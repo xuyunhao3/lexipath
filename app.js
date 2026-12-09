@@ -53,7 +53,7 @@
   function defaultState() {
     return {
       v: 2, level: null, placed: false, words: {}, days: {}, streak: { count: 0, last: null },
-      goal: 20, speechRate: 0.9, exams: [], mistakes: {},
+      goal: 20, speechRate: 0.9, listenRate: 1, listenNotes: {}, exams: [], mistakes: {},
       course: { day: 1, done: {}, writing: {}, test: null, quiz: {} },
       profile: {}, profileHistory: [], focus: {}, plan: null, recentQ: [],
       gate: { ver: 1, days: {}, weeks: {}, stages: {} }, dailyLog: {},
@@ -74,6 +74,8 @@
         if (!st.profile || typeof st.profile !== 'object') st.profile = {};
         if (!Array.isArray(st.profileHistory)) st.profileHistory = [];
         if (!st.focus || typeof st.focus !== 'object') st.focus = {};
+        if (!st.listenNotes || typeof st.listenNotes !== 'object') st.listenNotes = {};
+        if (!st.listenRate) st.listenRate = 1;
         if (!Array.isArray(st.recentQ)) st.recentQ = [];
         if (!st.plan) st.plan = null;
         if (!st.gate || typeof st.gate !== 'object') st.gate = { ver: 1, days: {}, weeks: {}, stages: {} };
@@ -164,14 +166,16 @@
      必须连续答对 3 次且达到第 5 轮才算掌握，不再靠一次答对。 */
   const MISTAKE_INTERVALS = [0, 1, 2, 4, 7, 15];
 
-  function isMastered(m) { return (m.box || 0) >= 5 && (m.streak || 0) >= 3; }
+  /* 连续答对 5 次后进入「已掌握」，之后按 7 / 30 / 60 天低频抽查 */
+  function isMastered(m) { return !!m.mastered || ((m.box || 0) >= 5 && (m.streak || 0) >= 5); }
   function mistakeList() {
     if (!S.mistakes) S.mistakes = {};
     return Object.keys(S.mistakes).map((k) => S.mistakes[k]);
   }
   function mistakeDue() {
     const now = Date.now();
-    return mistakeList().filter((m) => !isMastered(m) && (m.due || 0) <= now)
+    /* 已掌握的错题也会在 7 / 30 / 60 天到期时回来抽查 */
+    return mistakeList().filter((m) => (m.due || 0) <= now)
       .sort((a, b) => (a.due || 0) - (b.due || 0));
   }
   function addMistake(e) {
@@ -186,10 +190,15 @@
       old.wrong = (old.wrong || 0) + 1;
       old.wrongStreak = (old.wrongStreak || 0) + 1;
       old.streak = 0;
+      /* 已掌握的题一旦又答错，立刻退回错题本 */
+      old.mastered = false;
+      old.masterStage = 0;
       Object.assign(old, e);
     } else {
       S.mistakes[e.key] = Object.assign({ box: 0, due: now, last: now, wrong: 1, right: 0, streak: 0, wrongStreak: 1 }, e);
     }
+    /* 新错题先并入专项判断，再统一保存 */
+    autoSyncFocus(true);
     S.planDirty = true;
     save();
   }
@@ -202,15 +211,29 @@
       m.right = (m.right || 0) + 1;
       m.streak = (m.streak || 0) + 1;
       m.wrongStreak = 0;
-      m.box = Math.min(5, (m.box || 0) + 1);
-      const base = MISTAKE_INTERVALS[Math.min(m.box, MISTAKE_INTERVALS.length - 1)];
-      const f = m.streak >= 2 ? 1.5 : 1;
-      m.due = Date.now() + Math.max(1, Math.round(base * f)) * DAY;
+      if (isMastered(m)) {
+        /* 已掌握：答对一次进入下一档低频抽查 */
+        m.masterStage = Math.min(3, (m.masterStage || 1) + 1);
+        m.due = Date.now() + (m.masterStage === 2 ? 30 : m.masterStage >= 3 ? 60 : 7) * DAY;
+      } else {
+        m.box = Math.min(5, (m.box || 0) + 1);
+        if (m.box >= 5 && m.streak >= 5) {
+          m.mastered = true;
+          m.masterStage = 1;
+          m.due = Date.now() + 7 * DAY;
+        } else {
+          const base = MISTAKE_INTERVALS[Math.min(m.box, MISTAKE_INTERVALS.length - 1)];
+          const f = m.streak >= 2 ? 1.5 : 1;
+          m.due = Date.now() + Math.max(1, Math.round(base * f)) * DAY;
+        }
+      }
     } else {
       m.wrong = (m.wrong || 0) + 1;
       m.wrongStreak = (m.wrongStreak || 0) + 1;
       m.streak = 0;
       m.box = 0;
+      m.mastered = false;
+      m.masterStage = 0;
       m.due = Date.now();
     }
   }
@@ -250,7 +273,8 @@
       key: kind + ':' + String(it[0]).slice(0, 80), kind: kind, skill: skill,
       topic: topic, errType: classifyError(topic, it[3], kind), reason: it[3] || '',
       q: it[0], opts: it[1].slice(), ans: it[2], why: it[3],
-      level: meta.level || null, diff: meta.diff || null, audio: meta.audio || null
+      level: meta.level || null, diff: meta.diff || null,
+      audio: meta.audio || (it && it.audio) || (Array.isArray(it) && typeof it[4] === 'string' ? it[4] : null)
     });
     checkFocus(skill, topic, meta.level);
   }
@@ -270,13 +294,14 @@
     return vs.find((x) => /en-GB/i.test(x.lang)) || vs.find((x) => /en[-_]US/i.test(x.lang)) || vs.find((x) => /^en/i.test(x.lang)) || null;
   }
   /* 浏览器语音不可用时，用在线发音兜底，保证听力训练一定有声音 */
-  function speakFallback(text) {
+  function speakFallback(text, done) {
     try {
       try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
       if (lastAudio) { try { lastAudio.pause(); } catch (e) { /* ignore */ } }
       const url = 'https://dict.youdao.com/dictvoice?type=2&audio=' + encodeURIComponent(String(text));
       const a = new Audio(url);
       lastAudio = a;
+      a.onended = typeof done === 'function' ? done : null;
       const p = a.play();
       if (p && p.catch) p.catch(() => {
         if (!warnedSpeech) { toast('发音播放被浏览器拦截，请先点击页面再试'); warnedSpeech = true; }
@@ -285,18 +310,18 @@
   }
   let speakTimer = null;
   let lastSpeak = { text: '', at: 0 };
-  function speak(text, rate) {
+  function speak(text, rate, done) {
     if (!text) return;
     const t = String(text);
     const now = Date.now();
     /* 400ms 内重复请求同一内容只朗读一次，避免多处触发叠加成重复播报 */
     if (lastSpeak.text === t && now - lastSpeak.at < 400) return;
     lastSpeak = { text: t, at: now };
-    if (!('speechSynthesis' in window)) { speakFallback(t); return; }
+    if (!('speechSynthesis' in window)) { speakFallback(t, done); return; }
     if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; }
     try {
       const v = englishVoice();
-      if (!v) { speakFallback(t); return; }
+      if (!v) { speakFallback(t, done); return; }
       const u = new SpeechSynthesisUtterance(t);
       u.lang = 'en-GB';
       u.rate = rate || S.speechRate || 0.9;
@@ -309,18 +334,70 @@
         started = true;
         if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; }
       };
-      u.onend = function () { ended = true; };
-      u.onerror = function () { if (!started) speakFallback(t); };
+      u.onend = function () {
+        ended = true;
+        if (typeof done === 'function') done();
+      };
+      u.onerror = function () { if (!started) speakFallback(t, done); };
       speechSynthesis.cancel();
       speechSynthesis.speak(u);
       /* 仅当 3 秒内既没开始也没结束时才判定为静默失败，避免读到一半被在线发音打断造成重复 */
       speakTimer = setTimeout(function () {
         speakTimer = null;
-        if (!started && !ended) speakFallback(t);
+        if (!started && !ended) speakFallback(t, done);
       }, 3000);
     } catch (e) {
-      speakFallback(t);
+      speakFallback(t, done);
     }
+  }
+
+  /* ================= 听力播放（倍速 / 单句循环 / 在线兜底） ================= */
+  let listenTimer = null;
+  let listenAudio = null;
+  function listenRate() { return Number(S.listenRate) || 1; }
+  function listenStop() {
+    if (STUDY) STUDY.listenLoop = -1;
+    if (listenTimer) { clearTimeout(listenTimer); listenTimer = null; }
+    if (listenAudio) { try { listenAudio.pause(); } catch (e) { /* ignore */ } listenAudio = null; }
+    try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+  }
+  /*
+   * 播放一句听力原文。单句播放与六维测评共用同一条 speak() 通路，
+   * 避免两套播放器行为不一致；repeat=true 时按 STUDY.listenLoop 循环。
+   */
+  function playListen(text, i, repeat) {
+    const t = String(text || '');
+    if (!t) { toast('这句还没有音频文本'); return; }
+    if (listenTimer) { clearTimeout(listenTimer); listenTimer = null; }
+    const again = function () {
+      if (!repeat || !STUDY || STUDY.listenLoop !== i) return;
+      listenTimer = setTimeout(function () {
+        if (STUDY && STUDY.listenLoop === i) playListen(t, i, true);
+      }, 700);
+    };
+    speak(t, listenRate(), again);
+  }
+  function listenRateHtml() {
+    const cur = listenRate();
+    return '<div class="listen-speed"><span>播放速度</span><div class="seg small">' +
+      [0.6, 0.8, 1, 1.2].map((r) => '<button data-act="listen-rate" data-v="' + r + '" class="' + (cur === r ? 'on' : '') + '">' + (r === 1 ? '1.0×' : r + '×') + '</button>').join('') +
+      '</div><span class="hint">可反复播放；点「单句循环」反复听同一句</span></div>';
+  }
+  function listenToolsHtml(i, hasZh) {
+    return '<div class="listen-tools">' +
+      '<button class="btn btn-ghost btn-sm" data-act="listen-transcript" data-i="' + i + '">查看原文</button>' +
+      (hasZh ? '<button class="btn btn-ghost btn-sm" data-act="reveal-s" data-i="' + i + '">中文</button>' : '') +
+      '<button class="btn btn-ghost btn-sm" data-act="listen-loop" data-i="' + i + '">单句循环</button>' +
+      '<button class="btn btn-ghost btn-sm" data-act="listen-note" data-i="' + i + '">没听懂？记下来</button></div>';
+  }
+  function listenNoteHtml(i) {
+    return '<div class="listen-note" id="lenote' + i + '" hidden>' +
+      '<div class="ln-label">没听懂的原因（可多选一个主要原因）</div>' +
+      '<div class="ln-chips">' + ['生词多', '连读弱', '语速快', '只听到部分'].map((r) =>
+        '<button class="ln-chip" data-act="listen-reason" data-i="' + i + '" data-v="' + r + '">' + r + '</button>').join('') + '</div>' +
+      '<input class="ln-words" id="lewords' + i + '" placeholder="没听懂的词，用逗号分隔（可留空）" />' +
+      '<div class="ln-acts"><button class="btn btn-primary btn-sm" data-act="listen-save-note" data-i="' + i + '">保存到复习计划</button>' +
+      '<span class="hint" id="lenote-msg' + i + '"></span></div></div>';
   }
 
   function testSound() {
@@ -431,7 +508,7 @@
     { id: 'dashboard', name: '今日必学', sub: '今天要做什么、到期复习与完成情况', icon: 'dashboard' },
     { id: 'train', name: '训练中心', sub: '自主选择知识点和能力专项训练', icon: 'bolt' },
     { id: 'review', name: '复习计划', sub: '到期复习与间隔记忆', icon: 'repeat' },
-    { id: 'mistakes', name: '错题本', sub: '错误记录、错误原因与掌握情况', icon: 'mistakes' },
+    { id: 'mistakes', name: '错题本', sub: '错题记录、高频错因与自动专项训练', icon: 'mistakes' },
     { id: 'words', name: '词汇库', sub: '词汇查询、学习与记忆', icon: 'book' },
     { id: 'test', name: '分级测试', sub: '初始诊断与阶段能力评估', icon: 'target' },
     { id: 'gate', name: '学习审核', sub: '检查任务完成质量和知识掌握程度', icon: 'target' },
@@ -613,6 +690,75 @@
     save();
     toast('「' + topic + '」反复出错，已自动安排专项训练');
   }
+  /* 按知识点查找已有专项（兼容 weak: 前缀，避免同一知识点重复建任务） */
+  function focusForTopic(skill, topic) {
+    if (!S.focus || !topic) return null;
+    const keys = Object.keys(S.focus);
+    for (let i = 0; i < keys.length; i++) {
+      const f = S.focus[keys[i]];
+      if (f && f.topic === topic && (f.skill || 'grammar') === (skill || 'grammar')) return { key: keys[i], item: f };
+    }
+    return null;
+  }
+  /* 高频错因与薄弱知识点自动并入专项训练：每次记录错题、启动应用时执行 */
+  function autoSyncFocus(noSave) {
+    if (!S.focus) S.focus = {};
+    let added = 0;
+    const stamp = Date.now();
+
+    /* 1. 高频错因：同一技能下同类错因累计 ≥3 次，取出现最多的知识点 */
+    const groups = {};
+    mistakeList().forEach((m) => {
+      const tag = m.aiTag || m.errType;
+      if (!tag) return;
+      const skill = m.skill || 'grammar';
+      const gk = skill + '::' + tag;
+      const g = groups[gk] || (groups[gk] = { skill: skill, tag: tag, count: 0, tmap: {} });
+      g.count++;
+      if (m.topic) g.tmap[m.topic] = (g.tmap[m.topic] || 0) + 1;
+    });
+    Object.keys(groups).forEach((gk) => {
+      const g = groups[gk];
+      if (g.count < 3) return;
+      const topics = Object.keys(g.tmap).sort((a, b) => g.tmap[b] - g.tmap[a]);
+      const topic = topics[0];
+      if (!topic) return;
+      const hit = focusForTopic(g.skill, topic);
+      /* 已有未完成专项：只更新累计次数 */
+      if (hit && !hit.item.done) {
+        if (g.count > (hit.item.wrong || 0)) { hit.item.wrong = g.count; S.planDirty = true; }
+        return;
+      }
+      /* 已完成过的专项，只有同类错因继续增加才重新打开 */
+      if (hit && hit.item.done && g.count <= (hit.item.wrong || 0)) return;
+      const key = hit ? hit.key : (g.skill + ':' + topic);
+      S.focus[key] = {
+        skill: g.skill, topic: topic, level: (hit && hit.item.level) || S.level || 'A2',
+        wrong: g.count, createdAt: stamp, done: false, errTag: g.tag, auto: 'err'
+      };
+      added++;
+    });
+
+    /* 2. 薄弱知识点：历史正确率 < 75% 且已练过 ≥3 题，最多自动并入 3 个 */
+    weakTopics(6).filter((w) => w.skill !== 'vocab' && w.total >= 3).slice(0, 3).forEach((w) => {
+      if (focusForTopic(w.skill, w.topic)) return;
+      /* 语法题或真实错题至少要有 3 道，保证专项能凑够一组练习 */
+      const pool = Math.max(
+        grammarIndex().filter((x) => x.topic === w.topic).length,
+        mistakeList().filter((m) => m.topic === w.topic).length
+      );
+      if (pool < 3) return;
+      S.focus[w.skill + ':' + w.topic] = {
+        skill: w.skill, topic: w.topic, level: S.level || 'A2',
+        wrong: 0, createdAt: stamp, done: false, auto: 'weak'
+      };
+      added++;
+    });
+
+    if (added) S.planDirty = true;
+    if (added && !noSave) save();
+    return added;
+  }
 
   /* ================= 每日学习计划 ================= */
   const PLAN_TOTAL_MIN = 30;
@@ -724,7 +870,7 @@
     /* 2. 薄弱专项：同一知识点只列一次 */
     const focusCut = busy ? 1 : 3;
     focusTasks.slice(0, focusCut).forEach((f) => {
-      tasks.push({ id: 'focus-' + f.key, type: 'focus', title: '薄弱专项：' + f.topic, sub: '正确率偏低 · 同知识点变式练习', min: busy ? 6 : 15, act: 'focus', ref: f.key });
+      tasks.push({ id: 'focus-' + f.key, type: 'focus', title: '专项训练：' + f.topic, sub: '高频错因 / 薄弱点 · 同知识点变式练习', min: busy ? 6 : 15, act: 'focus', ref: f.key });
     });
     if (!focusTasks.length && weak) {
       tasks.push({ id: 'weak', type: 'focus', title: '薄弱点：' + weak.topic, sub: '历史正确率 ' + weak.pct + '% · 5 题专项', min: busy ? 6 : 15, act: 'weak', weak: true, topic: weak.topic, skill: weak.skill });
@@ -1210,7 +1356,7 @@
     const ps = planStats();
     const coreMin = plan.tasks.filter(planTaskIsCore).reduce((s, t) => s + (t.min || 0), 0);
     const pct = ps.total ? Math.min(100, Math.round((ps.done / ps.total) * 100)) : 0;
-    const focus = activeFocus();
+    const focusPending = Object.keys(S.focus || {}).filter((k) => !S.focus[k].done).length;
     const assessed = SKILLS.filter((s) => skillLevel(s.id)).length;
     const weak = weakTopics(3);
 
@@ -1269,20 +1415,11 @@
       <button class="btn btn-primary" data-act="go" data-view="course">继续学习</button>
     </div>
 
-    ${focus ? `<div class="card focus-banner">
-      <div class="mb-left">
-        <span class="cb-tag focus">专项训练</span>
-        <h3>「${esc(focus.topic)}」反复出错，已自动安排专项</h3>
-        <p class="muted">这个知识点累计错了 ${focus.wrong} 次。先看 2 分钟基础讲解，再做 5 道同知识点练习，把它从错题本里清掉。</p>
-      </div>
-      <button class="btn btn-primary" data-act="focus-start" data-key="${esc(focus.key)}">开始专项训练</button>
-    </div>` : ''}
-
     <div class="card mistake-banner">
       <div class="mb-left">
         <span class="cb-tag mk">错题本</span>
-        <h3>${mDue} 道错题今天待强化</h3>
-        <p class="muted">${mAll.length ? '共 ' + mAll.length + ' 道错题，已掌握 ' + mMastered + ' 道。错题按知识点分类，答错会缩短间隔，答对会延长间隔。' : '做错的题会自动收进来，并按知识点分类，不用手抄。'}</p>
+        <h3>${mDue} 道错题待强化${focusPending ? ' · ' + focusPending + ' 个专项训练' : ''}</h3>
+        <p class="muted">${mAll.length ? '共 ' + mAll.length + ' 道错题，已掌握 ' + mMastered + ' 道。错题按知识点分类，薄弱点和高频错因会自动进入专项训练。' : '做错的题会自动收进来，并按知识点分类；薄弱点会自动进入专项训练。'}</p>
       </div>
       <button class="btn btn-soft" data-act="go" data-view="mistakes">去错题本</button>
     </div>
@@ -1640,6 +1777,15 @@
     const listHtml = due.slice(0, 12).map((w) =>
       `<div class="list-row"><div style="display:flex;align-items:center;gap:10px"><span class="lv-pill lv-${w.level}">${w.level}</span><div><b>${esc(w.word)}</b> <span class="muted">${esc(w.cn)}</span></div></div><span class="muted" style="font-size:12px">第 ${S.words[w.id].box} 轮</span></div>`
     ).join('');
+    const lnDue = Object.keys(S.listenNotes || {}).map((k) => S.listenNotes[k])
+      .filter((n) => (n.due || 0) <= Date.now()).sort((a, b) => (a.due || 0) - (b.due || 0));
+    const lnHtml = lnDue.length ? lnDue.slice(0, 8).map((n) =>
+      '<div class="list-row"><div><b>' + esc(n.en) + '</b><div class="muted">' +
+      esc(n.reason || '没听懂') + (n.words && n.words.length ? ' · 生词：' + esc(n.words.join('、')) : '') +
+      '</div></div><div style="display:flex;gap:6px">' +
+      '<button class="btn btn-soft btn-sm" data-act="ln-play" data-key="' + esc(n.key) + '">再听</button>' +
+      '<button class="btn btn-ghost btn-sm" data-act="ln-done" data-key="' + esc(n.key) + '">已复习</button></div></div>').join('')
+      : '<div class="empty" style="padding:18px"><p>听力模块里点「没听懂？记下来」，句子、原因和生词会出现在这里。</p></div>';
     document.getElementById('view-review').innerHTML = `
       <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;margin-bottom:18px">
         <div>
@@ -1662,6 +1808,10 @@
           <div class="list-row"><div>第 6 轮以上<div class="muted">长期记忆</div></div><b>15–60 天</b></div>
           <p class="muted" style="margin-top:14px;line-height:1.7">答错会立即回到第 1 轮，并在当天重新出现；答对则进入下一轮，间隔翻倍延长。</p>
         </div>
+      </div>
+      <div class="card" style="margin-top:18px">
+        <div class="card-head"><h3>听力复习</h3><span class="hint">没听懂的句子与生词 · 到期 ${lnDue.length} 条</span></div>
+        ${lnHtml}
       </div>`;
   }
 
@@ -1686,10 +1836,57 @@
     return (m.topic ? m.topic + ' · ' : '') + (m.errType ? m.errType + ' · ' : '') + base;
   }
   function mistakeDueText(m) {
-    if (isMastered(m)) return '已掌握';
     const diff = Math.floor((Date.now() - (m.due || 0)) / DAY);
+    if (isMastered(m)) {
+      if (diff >= 0) return '已掌握 · 今天抽查';
+      return '已掌握 · ' + Math.ceil(-diff) + ' 天后抽查';
+    }
     if (diff >= 0) return diff === 0 ? '今天到期' : '已到期 ' + diff + ' 天';
     return Math.ceil(-diff) + ' 天后';
+  }
+
+  /* 还原“填上正确答案后的完整句子”，用于展示与翻译 */
+  function mistakeCorrectSentence(m) {
+    if (!m) return '';
+    if (m.kind === 't') return m.en || m.answer || '';
+    if (m.kind === 'w') return '';
+    const ans = m.opts && m.ans != null ? m.opts[m.ans] : (m.answer || '');
+    const q = m.q || '';
+    if (!q) return ans || '';
+    if (/_{2,}/.test(q)) return q.replace(/_{2,}/, ans);
+    /* 纯中文题干（如“选出 child 的正确复数形式”）没有可还原的句子，只显示答案 */
+    if (/[\u4e00-\u9fa5]/.test(q)) return ans || '';
+    return q;
+  }
+  function mistakeZh(m) {
+    if (!m) return '';
+    if (m.kind === 't') return m.q || '';
+    return m.zh || '';
+  }
+  async function aiMistakeTranslation(key, btn) {
+    const m = S.mistakes && S.mistakes[key];
+    if (!m) return;
+    if (!aiConfigured()) { toast('请先在设置里配置 AI 接口'); return; }
+    const sentence = mistakeCorrectSentence(m);
+    if (!sentence) { toast('这道题没有可翻译的英文句子'); return; }
+    const old = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '翻译中…'; }
+    try {
+      const text = await aiChat([
+        { role: 'system', content: '你是英语老师。把用户给出的英文句子翻译成自然、准确的中文，只输出译文，不要解释。' },
+        { role: 'user', content: sentence }
+      ]);
+      m.zh = String(text || '').trim().slice(0, 240);
+      save();
+      /* 就地更新，避免重新渲染把折叠面板关掉 */
+      const holder = btn && btn.parentElement;
+      if (holder) holder.textContent = m.zh;
+      else renderMistakes();
+      toast('中文翻译已生成');
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = old; }
+      toast('翻译失败：' + aiErrText(e));
+    }
   }
 
   function renderMistakes() {
@@ -1704,17 +1901,20 @@
       if (am !== bm) return am ? 1 : -1;
       return (a.due || 0) - (b.due || 0);
     });
-    const rows = list.slice(0, 60).map((m) => {
+    const mistakeRowHtml = (m) => {
       const w = m.wordId ? BY_ID[m.wordId] : null;
       const prompt = m.kind === 'w' ? (w ? w.word : m.wordId || '') : (m.q || '');
       const answer = m.opts && m.ans != null ? m.opts[m.ans] : (w ? w.word + ' — ' + w.cn : (m.en || m.reason || ''));
       const why = m.why || (m.kind !== 'w' ? m.reason : '') || '';
+      const sentence = mistakeCorrectSentence(m);
+      const zh = mistakeZh(m);
       const k = esc(m.key || '');
       return `<div class="mistake-row">
       <div class="mr-main">
         <div class="mr-top"><span class="mr-badge k-${m.kind}">${mistakeKindName(m.kind)}</span>
         ${m.errType ? '<span class="mr-tag">' + esc(m.errType) + '</span>' : ''}
         ${m.aiTag ? '<span class="mr-tag mk-ai">AI：' + esc(m.aiTag) + '</span>' : ''}
+        ${(m.wrongStreak || 0) >= 3 ? '<span class="mr-tag mk-warn">连错 ' + (m.wrongStreak || 0) + ' 次</span>' : ''}
         ${m.topic ? '<span class="mr-tag">' + esc(m.topic) + '</span>' : ''}
         <span class="mr-box">第 ${(m.box || 0)} 轮 / 5 · 连对 ${(m.streak || 0)}</span></div>
         <div class="mr-title">${esc(mistakeTitle(m))}</div>
@@ -1729,17 +1929,43 @@
         ${m.lastWrong ? '<div class="mk-line"><b>你的答案</b><span class="mk-wrong">' + esc(String(m.lastWrong).slice(0, 140)) + '</span></div>' : ''}
         <div class="mk-line"><b>正确答案</b><span class="mk-answer">${esc(answer || '—')}</span></div>
         ${why ? '<div class="mk-line"><b>解析</b><span>' + esc(why) + '</span></div>' : ''}
+        ${sentence ? '<div class="mk-line"><b>正确句子</b><span class="mk-answer">' + esc(sentence) + '</span></div>' : ''}
+        ${sentence ? '<div class="mk-line"><b>中文翻译</b><span>' + (zh
+          ? esc(zh)
+          : '<button class="btn btn-ghost btn-sm" data-act="mk-translate" data-key="' + k + '">用 AI 翻译正确句子</button>') + '</span></div>' : ''}
         <div class="mk-reason-wrap">
           <label>我当时是怎么想的（错因）</label>
           <textarea class="mk-reason" data-key="${k}" placeholder="例如：把 past 看成 passed，没注意时态…">${esc(m.userReason || '')}</textarea>
           <div class="mk-acts">
             <button class="btn btn-soft btn-sm" data-act="mk-save-reason" data-key="${k}">保存错因</button>
             <button class="btn btn-ghost btn-sm" data-act="mk-ai-reason" data-key="${k}">AI 识别错因</button>
+            ${(m.wrongStreak || 0) >= 3 ? '<button class="btn btn-primary btn-sm" data-act="mk-intensive" data-key="' + k + '">进入同类型强化</button>' : ''}
             ${m.aiTag ? '<span class="mr-tag mk-ai">AI 判定：' + esc(m.aiTag) + '</span>' : ''}
           </div>
         </div>
       </div>
     </details>`;
+    };
+    /* 按错误类型分组，默认只展开今天到期的组，避免列表过长 */
+    const picked = list.slice(0, 60);
+    const groups = {};
+    picked.forEach((m) => {
+      const tag = m.aiTag || m.errType || '未分类';
+      const gk = (m.skill || 'grammar') + '::' + tag;
+      if (!groups[gk]) groups[gk] = { skill: m.skill || 'grammar', tag: tag, items: [] };
+      groups[gk].items.push(m);
+    });
+    const groupArr = Object.keys(groups).map((k) => groups[k]).sort((a, b) => b.items.length - a.items.length);
+    const skillCode = { grammar: 'g', reading: 'r', listening: 'l', writing: 't', vocab: 'w' };
+    const rows = groupArr.map((g) => {
+      const pendN = g.items.filter((m) => !isMastered(m)).length;
+      const dueN = g.items.filter((m) => (m.due || 0) <= Date.now()).length;
+      return '<details class="mk-group"' + (dueN ? ' open' : '') + '><summary>' +
+        '<b>' + esc(g.tag) + '</b>' +
+        '<span class="mk-group-meta">' + mistakeKindName(skillCode[g.skill] || 'g') + ' · ' + g.items.length + ' 道' +
+        (pendN ? ' · 待强化 ' + pendN : '') + (dueN ? ' · 今天到期 ' + dueN : '') + '</span>' +
+        '<span class="mk-group-arrow">展开 / 收起</span></summary>' +
+        '<div class="mk-group-body">' + g.items.map(mistakeRowHtml).join('') + '</div></details>';
     }).join('');
 
     const tabs = [['pending', '待强化', pending.length], ['mastered', '已掌握', mastered.length], ['all', '全部', all.length]].map((x) =>
@@ -1766,17 +1992,34 @@
     });
     const hotErr = Object.keys(errMap).map((k) => errMap[k]).filter((g) => g.count >= 3).sort((a, b) => b.count - a.count);
     hotErr.forEach((g) => {
-      const f = S.focus && S.focus[g.skill + ':' + g.topic];
-      g.inFocus = !!(f && !f.done);
+      const hit = focusForTopic(g.skill, g.topic);
+      g.inFocus = !!(hit && !hit.item.done);
+      g.focusDone = !!(hit && hit.item.done);
     });
+    /* 专项训练：高频错因与薄弱点自动进入，统一放在错题本里发起 */
+    const focusKeys = Object.keys(S.focus || {}).filter((k) => !S.focus[k].done);
+    const focusDone = Object.keys(S.focus || {}).filter((k) => S.focus[k].done).length;
+    const focusList = focusKeys.map((k) => Object.assign({ key: k }, S.focus[k]));
+    focusList.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const focusSrc = (f) => f.auto === 'weak' ? '薄弱点' : f.auto === 'err' ? '高频错因' : '反复出错';
+    const focusHtml = '<div class="card focus-box" style="margin-bottom:18px">' +
+      '<div class="card-head"><h3>专项训练</h3><span class="hint">薄弱点与高频错因自动进入 · 待练 ' + focusList.length + ' 个' + (focusDone ? ' · 已完成 ' + focusDone + ' 个' : '') + '</span></div>' +
+      (focusList.length
+        ? focusList.map((f) => '<div class="list-row"><div><b>' + esc(f.topic) + '</b>' +
+          '<div class="muted">' + esc(focusSrc(f)) + (f.errTag ? ' · ' + esc(f.errTag) : '') + (f.wrong ? ' · 累计 ' + f.wrong + ' 次' : ' · 正确率偏低') + '</div></div>' +
+          '<button class="btn btn-soft btn-sm" data-act="focus-start" data-key="' + esc(f.key) + '">开始专项</button></div>').join('')
+        : '<div class="empty" style="padding:18px"><p>暂时没有需要专项训练的知识点。同一知识点累计错 3 次、或同类错因累计 3 次，会自动出现在这里。</p></div>') +
+      '</div>';
     const hotErrHtml = hotErr.length ? '<div class="card hot-err" style="margin-bottom:18px">' +
-      '<div class="card-head"><h3>高频错因</h3><span class="hint">同类原因 ≥3 次，已并入薄弱点</span></div>' +
+      '<div class="card-head"><h3>高频错因</h3><span class="hint">同类原因 ≥3 次，自动并入专项训练</span></div>' +
       hotErr.map((g) => '<div class="list-row"><div><b>' + esc(g.tag) + '</b>' +
         '<div class="muted">' + mistakeKindName({ grammar: 'g', reading: 'r', listening: 'l', writing: 't', vocab: 'w' }[g.skill] || 'g') +
         ' · 共 ' + g.count + ' 次' + (g.topic ? ' · 主要知识点：' + esc(g.topic) : '') + '</div></div>' +
         (g.inFocus
-          ? '<span class="mr-tag mk-ai">已在薄弱点</span>'
-          : '<button class="btn btn-soft btn-sm" data-act="mk-merge-err" data-skill="' + esc(g.skill) + '" data-tag="' + esc(g.tag) + '" data-topic="' + esc(g.topic || '') + '">并入薄弱点</button>') +
+          ? '<span class="mr-tag mk-ai">已在专项训练</span>'
+          : g.focusDone
+            ? '<span class="mr-tag">专项已完成</span>'
+            : '<button class="btn btn-soft btn-sm" data-act="mk-merge-err" data-skill="' + esc(g.skill) + '" data-tag="' + esc(g.tag) + '" data-topic="' + esc(g.topic || '') + '">并入专项训练</button>') +
         '</div>').join('') +
       '</div>' : '';
     const topicHtml = top.length ? top.map((t, i) => `<div class="list-row">
@@ -1789,15 +2032,16 @@
         <div>
           <div class="stat-label">今日待强化</div>
           <div class="stat-value" style="margin:6px 0 2px">${due.length} <small>道错题</small></div>
-          <p class="muted" style="max-width:680px;line-height:1.7">错题按“技能 + 知识点 + 错误类型”分类；答错缩短间隔，答对延长间隔；连续答对 3 次且到第 5 轮才算掌握。同一知识点累计错 3 次会自动进入专项训练。</p>
+          <p class="muted" style="max-width:680px;line-height:1.7">错题按“技能 + 知识点 + 错误类型”分类；答错缩短间隔，答对延长间隔；连续答对 3 次且到第 5 轮才算掌握。同一知识点累计错 3 次、或同类错因累计 3 次，都会自动并入专项训练。</p>
         </div>
         <button class="btn btn-primary btn-lg" data-act="mk-practice" ${due.length ? '' : 'disabled'}>开始强化（最多 10 题）</button>
       </div>
       <div class="grid-3" style="margin-bottom:18px">
         ${statCard('错题总数', all.length, '道', '自动收集并按知识点归档')}
         ${statCard('待强化', pending.length, '道', '到期后会在这里提醒')}
-        ${statCard('已掌握', mastered.length, '道', '连对 3 次且到第 5 轮')}
+        ${statCard('已掌握', mastered.length, '道', '连对 5 次后转 7/30/60 天抽查')}
       </div>
+      ${focusHtml}
       ${hotErrHtml}
       <div class="grid-2">
         <div class="card">
@@ -1811,7 +2055,7 @@
           <div class="list-row"><div>原题巩固<div class="muted">第 1 次：当天重做，立刻纠正</div></div><b>当天</b></div>
           <div class="list-row"><div>变式复习<div class="muted">第 2 次：同知识点新题</div></div><b>1–2 天</b></div>
           <div class="list-row"><div>独立输出<div class="muted">第 3 次：自己造一个句子</div></div><b>2–4 天</b></div>
-          <div class="list-row"><div>长期巩固<div class="muted">连对 3 次且到第 5 轮才标记掌握</div></div><b>7–15 天</b></div>
+          <div class="list-row"><div>长期巩固<div class="muted">连对 5 次后标记掌握，再按 7 / 30 / 60 天抽查</div></div><b>7–15 天</b></div>
         </div>
       </div>`;
   }
@@ -1890,14 +2134,15 @@
       }
       if (m.kind === 'g' && (m.variant || 0) === 2) {
         return Object.assign(base, {
-          mode: 'self', head: '用「' + (m.topic || '该知识点') + '」独立写一个英文句子',
-          sub: '写完后对照解析自评，能独立写出才算真正掌握', ref: m.why || ''
+          mode: 'self', head: '用「' + (m.topic || '该知识点') + '」写一个英文句子',
+          sub: '先自己写一句，再对照参考句子和解析自评；写不出来也没关系，看完参考再练一遍',
+          ref: mistakeCorrectSentence(m)
         });
       }
       const opts = m.opts || [];
       return Object.assign(base, {
         mode: 'choice', head: m.q, options: opts,
-        ans: opts[m.ans], why: m.why || '', listen: m.kind === 'l', audio: m.audio || ''
+        ans: opts[m.ans], why: m.why || '', listen: m.kind === 'l', audio: m.audio || listenAudioFor(m.q)
       });
     }
     if (m.kind === 't') return Object.assign(base, { mode: 'input', head: '中译英：' + m.q, keys: m.keys || [], ref: m.en || '' });
@@ -1917,103 +2162,258 @@
     return Object.assign(base, { mode: 'choice', head: w.word, sub: w.ipa + ' · 选择正确释义', options: cnOptions(w), ans: w.cn, why: w.word + ' — ' + w.cn, w: w });
   }
 
-  function startMistakePractice() {
-    const due = mistakeDue();
-    if (!due.length) { toast('今天没有到期错题，明天再来巩固'); return; }
+  /* 连续答错 3 次以上：从同知识点题库抽不同题目做强化 */
+  function intensivePool(m) {
+    const out = [];
+    const seen = {};
+    if (m.kind === 'w') {
+      const w = BY_ID[m.wordId];
+      const topic = w ? w.topic : '';
+      /* 保持与原题同一题型，避免「拼写错」却练成简单的词义选择 */
+      const want = (m.type === 'spell' || m.type === 'c2w' || m.type === 'cloze' || m.type === 'listen') ? m.type : 'w2c';
+      const cand = shuffle(WORDS.filter((x) => x.id !== m.wordId && x.li <= userLi() && (!topic || x.topic === topic)));
+      cand.slice(0, 5).forEach((x) => {
+        let t = want;
+        if (t === 'cloze' && !clozeOf(x)) t = 'c2w';
+        out.push({ key: 'int:' + x.id, kind: 'w', type: t, wordId: x.id, skill: 'vocab', topic: x.topic, level: x.level, wrong: 0 });
+      });
+      return out;
+    }
+    const target = (m.topic || '').trim();
+    const add = function (x) {
+      const prompt = x.q[0];
+      const k = qKey(prompt);
+      if (seen[k] || (m.q && k === qKey(m.q))) return;
+      seen[k] = 1;
+      out.push({ key: 'int:' + k, kind: 'g', skill: x.skill || 'grammar', topic: x.topic, level: x.level, q: prompt, opts: x.q[1].slice(), ans: x.q[2], why: x.q[3], wrong: 0 });
+    };
+    shuffle(grammarIndex()).forEach((x) => { if (target && x.topic === target) add(x); });
+    /* 同知识点题目不足时，用同等级的其他题打乱补足，避免每次都抽到最简单的那几道 */
+    if (out.length < 3) {
+      const filler = shuffle(grammarIndex().filter((x) => (!target || x.topic !== target) && (!m.level || x.level === m.level)));
+      filler.forEach((x) => { if (out.length < 5) add(x); });
+      if (out.length < 5) shuffle(grammarIndex()).forEach((x) => { if (out.length < 5 && (!target || x.topic !== target)) add(x); });
+    }
+    return out.slice(0, 5);
+  }
+  function startIntensive(key) {
+    const m = S.mistakes && S.mistakes[key];
+    if (!m) return;
+    const pool = intensivePool(m);
+    if (pool.length < 3) { toast('同类型题目不足 3 道，先复习原题与解析'); return; }
+    const items = pool.map(prepareMistake).filter(Boolean);
+    if (!items.length) { toast('强化题目生成失败'); return; }
     trackStart();
-    const items = due.slice(0, 10).map(prepareMistake).filter(Boolean);
-    if (!items.length) { toast('错题数据需要重新生成'); return; }
     STUDY.open = true;
     STUDY.day = 0;
     STUDY.block = 'm';
     STUDY.mItems = items;
+    STUDY.mIndex = 0;
+    STUDY.mDone = {};
+    STUDY.timerStarted = false;
     STUDY.selfOk = {};
     STUDY.quizLocked = false;
     STUDY.focusKey = null;
-    document.getElementById('studyTag').textContent = 'MISTAKE · 强化训练';
-    document.getElementById('studyTitle').textContent = '错题强化 · ' + items.length + ' 题';
+    STUDY.intensiveKey = key;
+    document.getElementById('studyTag').textContent = 'INTENSIVE · 同类型强化';
+    document.getElementById('studyTitle').textContent = '强化训练 · ' + items.length + ' 题';
     document.getElementById('studyMask').hidden = false;
     document.body.style.overflow = 'hidden';
     renderMistakePractice();
   }
 
+  function startMistakePractice() {
+    const due = shuffle(mistakeDue());
+    if (!due.length) { toast('今天没有到期错题，明天再来巩固'); return; }
+    trackStart();
+    const items = due.slice(0, 10).map(prepareMistake).filter(Boolean);
+    if (!items.length) { toast('错题数据需要重新生成'); return; }
+    /* 同一单词只保留一道题（拼写优先），避免词义题先把单词露出来 */
+    const byWord = {};
+    const uniq = [];
+    items.forEach((it) => {
+      const wid = it.w ? it.w.id : (it.m && it.m.wordId);
+      if (!wid) { uniq.push(it); return; }
+      if (!byWord[wid]) { byWord[wid] = it; uniq.push(it); return; }
+      if (it.mode === 'spell' && byWord[wid].mode !== 'spell') {
+        const idx = uniq.indexOf(byWord[wid]);
+        if (idx >= 0) uniq[idx] = it;
+        byWord[wid] = it;
+      }
+    });
+    STUDY.open = true;
+    STUDY.day = 0;
+    STUDY.block = 'm';
+    STUDY.mItems = uniq;
+    STUDY.mIndex = 0;
+    STUDY.mDone = {};
+    STUDY.timerStarted = false;
+    STUDY.selfOk = {};
+    STUDY.quizLocked = false;
+    STUDY.focusKey = null;
+    document.getElementById('studyTag').textContent = 'MISTAKE · 强化训练';
+    document.getElementById('studyTitle').textContent = '错题强化 · ' + uniq.length + ' 题';
+    document.getElementById('studyMask').hidden = false;
+    document.body.style.overflow = 'hidden';
+    renderMistakePractice();
+  }
+
+  /* 错题练习逐题展示：做完当前题才出现下一题，避免前一题泄露后一题答案 */
   function renderMistakePractice() {
     const items = STUDY.mItems || [];
     const body = document.getElementById('studyBody');
-    const html = items.map((it, i) => {
-      const m = it.m || {};
-      const tags = '<div class="mk-tags">' +
-        '<span class="mr-badge k-' + (m.kind || 'g') + '">' + mistakeKindName(m.kind) + '</span>' +
-        (m.topic ? '<span class="mr-tag">' + esc(m.topic) + '</span>' : '') +
-        (m.errType ? '<span class="mr-tag">' + esc(m.errType) + '</span>' : '') +
-        '<span class="mr-tag">' + (it.label || '原题复现') + '</span></div>';
-      if (it.mode === 'choice') {
-        return '<div class="q-item" id="mebox' + i + '">' + tags +
-          '<div class="q-item-title">' + (i + 1) + '. ' + esc(it.head) + '</div>' +
-          (it.sub ? '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' : '') +
-          (it.listen ? '<div style="margin-bottom:8px"><button class="btn btn-soft btn-sm" data-act="mk-say" data-i="' + i + '">播放发音</button></div>' : '') +
-          '<div class="q-opts">' + it.options.map((o, j) =>
-            '<label class="q-opt"><input type="radio" name="meq' + i + '" value="' + j + '" /><span>' + 'ABCD'[j] + '. ' + esc(o) + '</span></label>').join('') +
-          '</div><div class="q-why" id="mewhy' + i + '"></div></div>';
-      }
-      if (it.mode === 'spell') {
-        return '<div class="q-item" id="mebox' + i + '">' + tags +
-          '<div class="q-item-title">' + (i + 1) + '. ' + esc(it.head) + ' · ' + esc(it.w.ipa) + '</div>' +
-          '<input class="spell-input" id="mein' + i + '" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入英文单词" />' +
-          '<div class="q-why" id="mewhy' + i + '"></div></div>';
-      }
-      if (it.mode === 'self') {
-        return '<div class="q-item" id="mebox' + i + '">' + tags +
-          '<div class="q-item-title">' + (i + 1) + '. ' + esc(it.head) + '</div>' +
-          '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' +
-          '<textarea class="write-box" id="meself' + i + '" placeholder="用英文写一句话..."></textarea>' +
-          '<div class="self-acts"><button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="0">还需要练</button>' +
-          '<button class="btn btn-soft btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="1">我写对了</button></div>' +
-          '<div class="q-why" id="mewhy' + i + '"></div></div>';
-      }
-      return '<div class="q-item" id="mebox' + i + '">' + tags +
-        '<div class="q-item-title">' + (i + 1) + '. ' + esc(it.head) + '</div>' +
-        '<input class="tr-input" id="mein' + i + '" placeholder="输入英文翻译" />' +
-        '<div class="q-why" id="mewhy' + i + '"></div></div>';
-    }).join('');
-    body.innerHTML = '<p class="study-goal">这些题来自你之前的错误，会按“原题 → 同知识点变式 → 独立造句”三轮复习。答对会升级，答错会缩短间隔重新排队。</p>' +
+    const foot = document.getElementById('studyFoot');
+    if (!items.length) { toast('没有可练习的题目'); return; }
+    if (!STUDY.mDone) STUDY.mDone = {};
+    if (typeof STUDY.mIndex !== 'number' || STUDY.mIndex < 0) STUDY.mIndex = 0;
+    if (STUDY.mIndex >= items.length) STUDY.mIndex = items.length - 1;
+    const i = STUDY.mIndex;
+    const it = items[i];
+    const m = it.m || {};
+    const res = STUDY.mDone[i];
+    const tags = '<div class="mk-tags">' +
+      '<span class="mr-badge k-' + (m.kind || 'g') + '">' + mistakeKindName(m.kind) + '</span>' +
+      (m.topic ? '<span class="mr-tag">' + esc(m.topic) + '</span>' : '') +
+      (m.errType ? '<span class="mr-tag">' + esc(m.errType) + '</span>' : '') +
+      '<span class="mr-tag">' + (STUDY.intensiveKey ? '同类型变式' : (it.label || '原题复现')) + '</span></div>';
+    const whyCls = 'q-why' + (res ? ' show ' + (res.ok ? 'ok' : 'no') : '');
+    let html = '';
+    if (it.mode === 'choice') {
+      html = '<div class="q-item" id="mebox' + i + '">' + tags +
+        '<div class="q-item-title">' + esc(it.head) + '</div>' +
+        (it.sub ? '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' : '') +
+        (it.listen ? '<div style="margin-bottom:8px"><button class="btn btn-soft btn-sm" data-act="mk-say" data-i="' + i + '">播放发音</button></div>' : '') +
+        '<div class="q-opts">' + it.options.map((o, j) => {
+          const cls = res ? (o === it.ans ? ' ok' : (res.chosen === o ? ' no' : '')) : '';
+          return '<label class="q-opt' + cls + '"><input type="radio" name="meq' + i + '" value="' + j + '"' + (res ? ' disabled' : '') + ' /><span>' + 'ABCD'[j] + '. ' + esc(o) + '</span></label>';
+        }).join('') +
+        '</div><div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
+    } else if (it.mode === 'spell') {
+      html = '<div class="q-item" id="mebox' + i + '">' + tags +
+        '<div class="q-item-title">' + esc(it.head) + ' · ' + esc(it.w.ipa) + '</div>' +
+        '<input class="spell-input' + (res ? (res.ok ? ' good' : ' bad') : '') + '" id="mein' + i + '" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入英文单词" value="' + (res ? esc(res.chosen) : '') + '"' + (res ? ' disabled' : '') + ' />' +
+        '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
+    } else if (it.mode === 'self') {
+      html = '<div class="q-item" id="mebox' + i + '">' + tags +
+        '<div class="q-item-title">' + esc(it.head) + '</div>' +
+        '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' +
+        '<textarea class="write-box" id="meself' + i + '" placeholder="用英文写一句话..."' + (res ? ' disabled' : '') + '>' + (res ? esc(res.chosen) : '') + '</textarea>' +
+        (res ? '' : '<div class="self-acts"><button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="0">还需要练</button>' +
+          '<button class="btn btn-soft btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="1">我写对了</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="mk-giveup" data-i="' + i + '">不会写，看参考</button>' +
+          (aiConfigured() ? '<button class="btn btn-ghost btn-sm" data-act="mk-ai-check" data-i="' + i + '">AI 批改</button>' : '') +
+          '</div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>') +
+        '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
+    } else {
+      html = '<div class="q-item" id="mebox' + i + '">' + tags +
+        '<div class="q-item-title">' + esc(it.head) + '</div>' +
+        '<input class="tr-input' + (res ? (res.ok ? ' ok' : ' no') : '') + '" id="mein' + i + '" placeholder="输入英文翻译" value="' + (res ? esc(res.chosen) : '') + '"' + (res ? ' disabled' : '') + ' />' +
+        '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div>' +
+        (res && aiConfigured() ? '<div class="self-acts"><button class="btn btn-ghost btn-sm" data-act="mk-ai-check" data-i="' + i + '">AI 审查我的翻译</button></div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>' : '') +
+        '</div>';
+    }
+    body.innerHTML = '<div class="study-plan-row"><span>第 ' + (i + 1) + ' / ' + items.length + ' 题</span><span>' +
+      (STUDY.intensiveKey ? '同类型强化 · 逐题作答' : '错题复习 · 逐题作答') + '</span></div>' +
+      '<p class="study-goal">' + (STUDY.intensiveKey
+        ? '这道题已连续答错 3 次以上，进入同知识点强化。下面是同类型的其他题目，完成本组后才会解除强化标记。'
+        : '这些题来自你之前的错误，会按“原题 → 同知识点变式 → 独立造句”三轮复习。答对会升级，答错会缩短间隔重新排队。') + '</p>' +
       '<div class="quiz-form">' + html + '</div>';
-    document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="mk-submit">提交并更新记忆曲线</button>';
+    if (res) {
+      foot.innerHTML = i < items.length - 1
+        ? '<button class="btn btn-primary btn-block btn-lg" data-act="mk-next">下一题</button>'
+        : '<button class="btn btn-primary btn-block btn-lg" data-act="mk-submit">' + (STUDY.intensiveKey ? '提交强化训练' : '提交并更新记忆曲线') + '</button>';
+    } else {
+      foot.innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="mk-grade">' + (i < items.length - 1 ? '提交，进入下一题' : '提交这题') + '</button>';
+    }
     body.scrollTop = 0;
-    STUDY.startedAt = Date.now();
-    clockStart(items.length * TIME_LIMIT.mcq, 'studyTimer', function () { submitMistakePractice(true); });
+    if (!STUDY.timerStarted) {
+      STUDY.timerStarted = true;
+      STUDY.startedAt = Date.now();
+      clockStart(items.length * TIME_LIMIT.mcq, 'studyTimer', function () { submitMistakePractice(true); });
+    }
   }
 
-  function submitMistakePractice(auto) {
-    if (STUDY.quizLocked) return;
-    STUDY.quizLocked = true;
-    clockStop();
-    let ok = 0;
-    (STUDY.mItems || []).forEach((it, i) => {
-      let right = false;
-      let chosen = '';
-      if (it.mode === 'choice') {
-        const sel = document.querySelector('input[name="meq' + i + '"]:checked');
-        right = !!sel && it.options[Number(sel.value)] === it.ans;
-        if (sel) chosen = it.options[Number(sel.value)];
-      } else if (it.mode === 'spell') {
-        const inp = document.getElementById('mein' + i);
-        chosen = inp ? inp.value : '';
-        right = !!inp && inp.value.trim().toLowerCase() === it.w.word.toLowerCase();
-        if (inp) { inp.disabled = true; inp.classList.add(right ? 'good' : 'bad'); }
-      } else if (it.mode === 'self') {
-        right = !!(STUDY.selfOk && STUDY.selfOk[i]);
-        const ta = document.getElementById('meself' + i);
-        chosen = ta ? ta.value : '';
-        if (ta) ta.disabled = true;
-      } else {
-        const inp = document.getElementById('mein' + i);
-        const val = (inp && inp.value ? inp.value : '').toLowerCase();
-        chosen = inp ? inp.value : '';
-        right = val.trim().length > 0 && (it.keys || []).every((k) => val.indexOf(String(k).toLowerCase()) !== -1);
-        if (inp) { inp.disabled = true; inp.classList.add(right ? 'good' : 'bad'); }
-      }
-      if (right) ok++;
+  /* 单题反馈文案：给出可核对的具体答案，造句/翻译题给参考句子而不是解析 */
+  function mistakeFeedbackText(it, res) {
+    const m = it.m || {};
+    const model = mistakeCorrectSentence(m);
+    let answerText = '';
+    if (it.mode === 'self') answerText = model || it.ref || '';
+    else if (it.mode === 'input') answerText = it.ref || model;
+    else if (it.mode === 'spell') answerText = it.w.word;
+    else answerText = it.ans;
+    const zh = (it.mode === 'self' || it.mode === 'input') ? mistakeZh(m) : '';
+    const why = it.why || m.why || '';
+    if (res && res.ok) return '正确。' + why;
+    const dot = /[.!?。？！]$/.test(String(answerText || '')) ? '' : '。';
+    if (it.mode === 'self' || it.mode === 'input') {
+      return '参考句子：' + (answerText || '—') + (zh ? '（' + zh + '）' : '') + dot +
+        (why ? '解析：' + why : '');
+    }
+    return '正确答案：' + (answerText || '—') + dot + why;
+  }
+
+  /* 造句 / 中译英：配置 AI 后可以审查学生写的英文 */
+  async function aiCheckSelf(i, btn) {
+    const it = (STUDY.mItems || [])[i];
+    if (!it) return;
+    if (!aiConfigured()) { toast('请先在设置里配置 AI 接口'); return; }
+    const isSelf = it.mode === 'self';
+    const el = document.getElementById((isSelf ? 'meself' : 'mein') + i);
+    const text = el ? String(el.value || '').trim() : '';
+    /* 翻译题在判分后输入框会被禁用，仍可读取已保存的作答 */
+    const answered = text || ((STUDY.mDone && STUDY.mDone[i] && STUDY.mDone[i].chosen) || '');
+    if (!answered) { toast(isSelf ? '先写出你的句子，再让 AI 批改' : '先写出你的翻译，再让 AI 审查'); return; }
+    const ref = mistakeCorrectSentence(it.m || {}) || it.ref || '';
+    const box = document.getElementById('meai' + i);
+    if (btn) { btn.disabled = true; btn.textContent = '审查中…'; }
+    if (box) box.textContent = 'AI 正在审查…';
+    try {
+      const sys = isSelf
+        ? '你是严格的英语老师。检查学生用指定知识点写的句子：1) 语法是否正确；2) 是否用到了该知识点；3) 给出中文点评和更好的写法。总字数不超过 150 字，直接给结论，不要客套。'
+        : '你是严格的英语老师。审查学生的中译英：1) 是否准确表达中文原意；2) 语法、时态、用词是否错误；3) 给出更自然的英文和中文原因。总字数不超过 150 字，直接给结论。';
+      const user = isSelf
+        ? '知识点：' + (it.m && it.m.topic ? it.m.topic : '') + '；参考句子：' + ref + '；学生句子：' + answered
+        : '中文原句：' + ((it.m && it.m.q) || it.head || '') + '；参考答案：' + ref + '；学生翻译：' + answered;
+      const out = await aiChat([
+        { role: 'system', content: sys },
+        { role: 'user', content: user }
+      ]);
+      if (box) box.textContent = String(out || '').trim().slice(0, 500);
+    } catch (e) {
+      if (box) box.textContent = '审查失败：' + aiErrText(e);
+    }
+    if (btn) { btn.disabled = false; btn.textContent = isSelf ? 'AI 批改' : 'AI 审查我的翻译'; }
+  }
+
+  /* 判定当前这一题，记录结果但不结束本组 */
+  function gradeMistakeItem(i) {
+    const it = (STUDY.mItems || [])[i];
+    if (!it) return null;
+    if (!STUDY.mDone) STUDY.mDone = {};
+    if (STUDY.mDone[i]) return STUDY.mDone[i];
+    let right = false;
+    let chosen = '';
+    if (it.mode === 'choice') {
+      const sel = document.querySelector('input[name="meq' + i + '"]:checked');
+      right = !!sel && it.options[Number(sel.value)] === it.ans;
+      if (sel) chosen = it.options[Number(sel.value)];
+    } else if (it.mode === 'spell') {
+      const inp = document.getElementById('mein' + i);
+      chosen = inp ? inp.value : '';
+      right = !!inp && inp.value.trim().toLowerCase() === it.w.word.toLowerCase();
+    } else if (it.mode === 'self') {
+      right = !!(STUDY.selfOk && STUDY.selfOk[i]);
+      const ta = document.getElementById('meself' + i);
+      chosen = ta ? ta.value : '';
+    } else {
+      const inp = document.getElementById('mein' + i);
+      const val = (inp && inp.value ? inp.value : '').toLowerCase();
+      chosen = inp ? inp.value : '';
+      right = val.trim().length > 0 && (it.keys || []).every((k) => val.indexOf(String(k).toLowerCase()) !== -1);
+    }
+    STUDY.mDone[i] = { ok: right, chosen: String(chosen) };
+    if (!STUDY.intensiveKey) {
       mistakeResult(it.key, right);
       const m = S.mistakes && S.mistakes[it.key];
       if (m) {
@@ -2023,24 +2423,24 @@
           checkFocus(m.skill || 'grammar', m.topic, m.level);
         }
       }
+    }
+    return STUDY.mDone[i];
+  }
 
-      if (it.mode === 'choice') {
-        const box = document.getElementById('mebox' + i);
-        if (box) {
-          box.querySelectorAll('.q-opt').forEach((lab, j) => {
-            lab.classList.toggle('ok', it.options[j] === it.ans);
-            const inp = lab.querySelector('input');
-            if (inp && inp.checked && !right) lab.classList.add('no');
-            if (inp) inp.disabled = true;
-          });
-        }
-      }
-      const why = document.getElementById('mewhy' + i);
-      if (why) {
-        const answerText = it.mode === 'input' ? (it.ref || '') : it.mode === 'spell' ? it.w.word : it.mode === 'self' ? (it.ref || '看看解析能否自己复述') : it.ans;
-        why.className = 'q-why show ' + (right ? 'ok' : 'no');
-        why.textContent = right ? ('正确。' + (it.why || '')) : ('正确答案 / 参考：' + answerText + '。' + (it.why || ''));
-      }
+  function submitMistakePractice(auto) {
+    if (STUDY.quizLocked) return;
+    STUDY.quizLocked = true;
+    clockStop();
+    /* 若当前题还没判定（例如时间到自动交卷），先判当前这题，已答过的题不再重复计分 */
+    if (!STUDY.mDone) STUDY.mDone = {};
+    const cur = Math.min(Math.max(0, STUDY.mIndex || 0), (STUDY.mItems || []).length - 1);
+    if (cur >= 0 && !STUDY.mDone[cur]) gradeMistakeItem(cur);
+    let ok = 0;
+    let answered = 0;
+    (STUDY.mItems || []).forEach((it, i) => {
+      if (!STUDY.mDone[i]) return;
+      answered++;
+      if (STUDY.mDone[i].ok) ok++;
     });
     dayRec().mkDone = true;
     completePlanTask('mk');
@@ -2049,15 +2449,48 @@
       if (f) f.done = true;
       completePlanTask('focus');
     }
+    /* 本轮答错会让同类错因累计增加，重新并入专项 */
+    autoSyncFocus(true);
     save();
-    const total = (STUDY.mItems || []).length;
+    const total = answered;
     const used = clockUsed(STUDY.startedAt);
-    document.getElementById('studyFoot').innerHTML =
-      '<div class="mk-result">' + (auto ? '时间到，已自动提交。' : '') + '本次答对 ' + ok + ' / ' + total + '，用时 ' + fmtClock(used) + '。答对的题进入下一轮变式，答错的题会缩短间隔重新排队。</div>' +
-      '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px">' +
-      '<button class="btn btn-primary" data-act="mk-again">换一组再练</button>' +
-      '<button class="btn btn-soft" data-act="study-to-mistakes">去错题本补错因</button>' +
-      '<button class="btn btn-ghost" data-act="close-study">完成</button></div>';
+    const resultHead = '<div class="mk-result">' + (auto ? '时间到，已自动提交。' : '') + '本次答对 ' + ok + ' / ' + total + '，用时 ' + fmtClock(used) + '。</div>';
+    const intensiveKey = STUDY.intensiveKey;
+    if (intensiveKey) {
+      const m = S.mistakes && S.mistakes[intensiveKey];
+      const pct = total ? ok / total : 0;
+      if (m) {
+        if (pct >= 0.6) { m.wrongStreak = 0; m.due = Date.now() + DAY; }
+        else { m.due = Date.now(); }
+      }
+      STUDY.intensiveKey = null;
+      save();
+      document.getElementById('studyFoot').innerHTML = resultHead +
+        '<p class="hint" style="margin-top:6px">' + (pct >= 0.6 ? '同类型强化完成，连续错误标记已解除。' : '正确率不足 60%，建议再练一组同类型题目。') + '</p>' +
+        '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px">' +
+        '<button class="btn btn-primary" data-act="mk-intensive" data-key="' + esc(intensiveKey) + '">再练一组</button>' +
+        '<button class="btn btn-ghost" data-act="close-study">完成</button></div>';
+    } else {
+      const needMap = {};
+      (STUDY.mItems || []).forEach((it) => {
+        const m = S.mistakes && S.mistakes[it.key];
+        if (m && (m.wrongStreak || 0) >= 3 && !isMastered(m)) needMap[it.key] = m.topic || '该知识点';
+      });
+      const needKeys = Object.keys(needMap);
+      if (needKeys.length) {
+        document.getElementById('studyFoot').innerHTML = resultHead +
+          '<p class="hint" style="margin-top:6px;color:#e8590c">以下知识点已连续答错 3 次以上，必须完成同类型强化：' + esc(needKeys.map((k) => needMap[k]).join('、')) + '</p>' +
+          '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px">' +
+          '<button class="btn btn-primary" data-act="mk-intensive" data-key="' + esc(needKeys[0]) + '">进入同类型强化（5 题）</button>' +
+          '<button class="btn btn-soft" data-act="study-to-mistakes">去错题本补错因</button></div>';
+      } else {
+        document.getElementById('studyFoot').innerHTML = resultHead +
+          '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px">' +
+          '<button class="btn btn-primary" data-act="mk-again">换一组再练</button>' +
+          '<button class="btn btn-soft" data-act="study-to-mistakes">去错题本补错因</button>' +
+          '<button class="btn btn-ghost" data-act="close-study">完成</button></div>';
+      }
+    }
     if (currentView === 'mistakes') renderMistakes();
     else if (currentView === 'dashboard') renderDashboard();
   }
@@ -2274,6 +2707,117 @@
       </div>`;
   }
 
+  /* ================= 本地账号（只读门禁） ================= */
+  const AUTH_KEY = 'lexipath.auth.v1';
+  const SESSION_KEY = 'lexipath.auth.session';
+  const AUTH = { account: null };
+  /* 未登录时仍可切换页面查看，但不能执行任何功能按钮 */
+  const AUTH_FREE_ACTS = { nav: 1, go: 1, 'auth-open': 1, 'auth-close': 1, 'auth-submit': 1 };
+  function loadAuth() {
+    try { AUTH.account = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); } catch (e) { AUTH.account = null; }
+  }
+  function isAuthed() {
+    try {
+      const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+      return !!(s && AUTH.account && s.id === AUTH.account.id);
+    } catch (e) { return false; }
+  }
+  function authSalt() {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    return btoa(String.fromCharCode.apply(null, b));
+  }
+  async function authHash(pw, saltB64) {
+    if (!(window.crypto && crypto.subtle)) throw new Error('当前环境不支持安全加密，请用 https 打开');
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+    const salt = Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0));
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: salt, iterations: 120000, hash: 'SHA-256' }, key, 256);
+    return btoa(String.fromCharCode.apply(null, new Uint8Array(bits)));
+  }
+  function openAuth(msg) {
+    if (isAuthed()) return;
+    let el = document.getElementById('authMask');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'authMask';
+      el.className = 'auth-mask';
+      document.body.appendChild(el);
+    }
+    const reg = !AUTH.account;
+    el.innerHTML = '<div class="auth-card">' +
+      '<div class="auth-head"><h3>' + (reg ? '创建本地账号' : '登录') + '</h3><button class="auth-x" data-act="auth-close">×</button></div>' +
+      '<p class="auth-note">' + (reg
+        ? '账号只保存在本机浏览器。手机号、邮箱或用户名都可以作为账号名，但不会发送验证码。密码加密保存，忘记后无法找回。'
+        : '本机账号：' + esc(AUTH.account.identifier) + '。登录状态会保持，直到你主动退出。') + '</p>' +
+      (msg ? '<p class="auth-err" style="color:#1971c2">' + esc(msg) + '</p>' : '') +
+      '<label class="auth-field">手机号 / 邮箱 / 用户名<input id="authId" autocomplete="username" value="' + (reg ? '' : esc(AUTH.account.identifier)) + '" placeholder="例如 138xxxxxxxx、you@mail.com 或 yourname" /></label>' +
+      '<label class="auth-field">密码<input id="authPw" type="password" autocomplete="' + (reg ? 'new-password' : 'current-password') + '" placeholder="至少 6 位" /></label>' +
+      (reg ? '<label class="auth-field">确认密码<input id="authPw2" type="password" autocomplete="new-password" placeholder="再输入一次" /></label>' : '') +
+      '<p class="auth-err" id="authErr"></p>' +
+      '<button class="btn btn-primary btn-block" data-act="auth-submit">' + (reg ? '创建并登录' : '登录') + '</button>' +
+      '</div>';
+    const pw = document.getElementById('authPw');
+    if (pw) pw.focus();
+  }
+  function closeAuth() { const el = document.getElementById('authMask'); if (el) el.remove(); }
+  function updateAuthUI() {
+    const bar = document.getElementById('authBar');
+    if (isAuthed()) {
+      document.body.classList.remove('auth-locked');
+      if (bar) bar.remove();
+      return;
+    }
+    document.body.classList.add('auth-locked');
+    if (!bar) {
+      const el = document.createElement('div');
+      el.id = 'authBar';
+      el.className = 'auth-bar';
+      el.innerHTML = '<span>只读模式 · 登录后解锁全部功能</span><button class="btn btn-primary btn-sm" data-act="auth-open">登录 / 注册</button>';
+      document.body.appendChild(el);
+    }
+  }
+  async function authSubmit() {
+    const idEl = document.getElementById('authId');
+    const pwEl = document.getElementById('authPw');
+    const pw2El = document.getElementById('authPw2');
+    const err = document.getElementById('authErr');
+    const id = idEl ? idEl.value.trim() : '';
+    const pw = pwEl ? pwEl.value : '';
+    const pw2 = pw2El ? pw2El.value : '';
+    try {
+      if (!AUTH.account) {
+        const okPhone = /^1[3-9]\d{9}$/.test(id);
+        const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id);
+        const okName = /^[\w\u4e00-\u9fa5.\-]{2,20}$/.test(id);
+        if (!okPhone && !okEmail && !okName) throw new Error('请输入手机号、邮箱或 2–20 位用户名');
+        if (pw.length < 6) throw new Error('密码至少 6 位');
+        if (pw !== pw2) throw new Error('两次输入的密码不一致');
+        const salt = authSalt();
+        const hash = await authHash(pw, salt);
+        AUTH.account = { id: 'a' + Date.now(), identifier: id, salt: salt, hash: hash, createdAt: Date.now() };
+        localStorage.setItem(AUTH_KEY, JSON.stringify(AUTH.account));
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: AUTH.account.id, at: Date.now() }));
+      } else {
+        if (id !== AUTH.account.identifier) throw new Error('账号或密码不正确');
+        const hash = await authHash(pw, AUTH.account.salt);
+        if (hash !== AUTH.account.hash) throw new Error('账号或密码不正确');
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: AUTH.account.id, at: Date.now() }));
+      }
+      closeAuth();
+      updateAuthUI();
+      switchView(currentView);
+      toast('已登录');
+      if (!localStorage.getItem(SYNC_INIT_KEY) && !hasLocalProgress() && !syncOn()) setTimeout(showRestorePrompt, 600);
+    } catch (e) {
+      if (err) err.textContent = e.message;
+    }
+  }
+  function authLogout() {
+    if (!window.confirm('退出后进入只读模式，所有功能需要重新登录才能使用。确定退出吗？')) return;
+    localStorage.removeItem(SESSION_KEY);
+    location.reload();
+  }
+
   /* ================= 设置 ================= */
   /* 配置区默认只读，点「配置」才展开输入框，保存后才生效，避免误改 */
   const CFG_EDIT = { ai: false, sync: false, repo: false };
@@ -2282,6 +2826,12 @@
     const rates = [{ v: 0.7, t: '慢' }, { v: 0.9, t: '标准' }, { v: 1.1, t: '快' }];
     document.getElementById('view-settings').innerHTML = `
       <div class="card" style="max-width:760px">
+        <div class="card-head"><h3>账号</h3><span class="hint">${isAuthed() ? '已登录' : '只读模式'}</span></div>
+        ${isAuthed()
+          ? '<p class="hint" style="margin-bottom:10px">当前账号：' + esc(AUTH.account.identifier) + '。登录状态会保持，直到你主动退出。</p><button class="btn btn-ghost btn-sm" data-act="auth-logout">退出登录</button>'
+          : '<p class="hint" style="margin-bottom:10px">未登录，所有功能只读。登录后可正常使用，账号只保存在本机。</p><button class="btn btn-primary btn-sm" data-act="auth-open">登录 / 注册</button>'}
+      </div>
+      <div class="card" style="max-width:760px;margin-top:18px">
         <div class="card-head"><h3>学习设置</h3></div>
         <div class="settings-row">
           <div><h4>每日目标</h4><p>每天计划完成的新学 + 复习词数</p></div>
@@ -3587,6 +4137,7 @@
       Object.keys(S.days || {}).length);
   }
   function showRestorePrompt() {
+    if (!isAuthed()) { openAuth('登录后可恢复云端学习数据'); return; }
     if (document.getElementById('restoreMask')) return;
     const el = document.createElement('div');
     el.id = 'restoreMask';
@@ -4084,6 +4635,7 @@
 
   function openStudy(day, block) {
     clockStop();
+    listenStop();
     const p = planOf(day);
     const meta = dayMeta(day);
     if (!meta) return;
@@ -4292,7 +4844,12 @@
   function closeStudy() {
     clockStop();
     trackStop();
+    listenStop();
     STUDY.open = false;
+    STUDY.intensiveKey = null;
+    STUDY.mIndex = 0;
+    STUDY.mDone = {};
+    STUDY.timerStarted = false;
     GATE.on = false;
     document.getElementById('studyMask').hidden = true;
     document.body.style.overflow = '';
@@ -4420,6 +4977,9 @@
         STUDY.day = 0;
         STUDY.block = 'm';
         STUDY.mItems = rel;
+        STUDY.mIndex = 0;
+        STUDY.mDone = {};
+        STUDY.timerStarted = false;
         STUDY.selfOk = {};
         STUDY.quizLocked = false;
         STUDY.focusKey = key;
@@ -4702,6 +5262,17 @@
   }
 
   /* 听力训练：从听力题库按当前等级抽题，听音频作答；题量不足时回退为课程句子精听 */
+  let listenAudioMap = null;
+  /* 旧错题可能没存录音：按题干从听力题库找回 */
+  function listenAudioFor(q) {
+    if (!listenAudioMap) {
+      listenAudioMap = {};
+      ((window.SKILL_BANK && window.SKILL_BANK.listening) || []).forEach((x) => {
+        if (x && x.q && x.audio) listenAudioMap[String(x.q).trim()] = x.audio;
+      });
+    }
+    return listenAudioMap[String(q || '').trim()] || '';
+  }
   function listenItems(n) {
     const bank = (window.SKILL_BANK && window.SKILL_BANK.listening) || [];
     if (!bank.length) return [];
@@ -4720,15 +5291,23 @@
   function renderListen() {
     const items = listenItems(2);
     if (!items.length) { renderListenRead(); return; }
+    listenStop();
     STUDY.quizPrefix = 'ls';
     STUDY.quizItems = items;
     STUDY.quizLocked = false;
+    STUDY.lTexts = items.map((it) => it[4] || '');
+    STUDY.lZh = items.map(() => '');
+    STUDY.lnReason = {};
     const body = document.getElementById('studyBody');
-    body.innerHTML = '<p class="muted" style="line-height:1.8;margin-bottom:12px">先点「播放音频」听，再选出最符合的答案。可以重复播放，但页面上不显示原文——必须听懂才能答对。</p>' +
-      '<div class="quiz-form">' + items.map((it, i) => quizItemHtml(it, i, 'ls')).join('') + '</div>';
+    body.innerHTML = '<p class="muted" style="line-height:1.8;margin-bottom:10px">先点「播放音频」听，再选出最符合的答案。原文默认隐藏，听完再点「查看原文」核对；没听懂的句子可以记进复习计划。</p>' +
+      listenRateHtml() +
+      '<div class="quiz-form">' + items.map((it, i) => quizItemHtml(it, i, 'ls') +
+        '<div class="listen-extra">' + listenToolsHtml(i) +
+        '<div class="listen-transcript" id="letext' + i + '" hidden>' + esc(it[4] || '（这句暂无原文）') + '</div>' +
+        listenNoteHtml(i) + '</div>').join('') + '</div>';
     document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="listen-submit">提交并完成本模块</button>';
     body.scrollTop = 0;
-    setTimeout(() => { if (STUDY.open && items[0] && items[0][4]) speak(items[0][4]); }, 300);
+    setTimeout(() => { if (STUDY.open && items[0] && items[0][4]) playListen(items[0][4], 0, false); }, 300);
   }
 
   function submitListen() {
@@ -4753,16 +5332,63 @@
   /* 题库不可用时的兜底：课程句子精听 */
   function renderListenRead() {
     const meta = STUDY.meta;
+    const ls = (meta && meta.ls) || [];
+    if (!ls.length) {
+      document.getElementById('studyBody').innerHTML = '<div class="empty"><h4>暂无听力材料</h4><p>完成前面的课程模块后，再回来做精听。</p></div>';
+      document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="study-finish">完成本模块</button>';
+      return;
+    }
+    listenStop();
+    STUDY.lTexts = ls.map((s) => s[0] || '');
+    STUDY.lZh = ls.map((s) => s[1] || '');
+    STUDY.lnReason = {};
     const body = document.getElementById('studyBody');
-    body.innerHTML = '<p class="muted" style="line-height:1.8;margin-bottom:6px">先听英文并尝试复述，再看中文对照。建议每句跟读 2 遍，注意重音与连读。</p>' +
-      '<p class="muted" style="line-height:1.8;margin-bottom:14px">如果没有声音，请到「设置」点「测试发音」，系统会自动切换到在线发音。</p>' +
-      '<div class="listen-list">' + meta.ls.map((s, i) =>
-        '<div class="listen-item"><button class="btn btn-soft btn-sm" data-act="play-s" data-i="' + i + '">播放</button>' +
-        '<div class="listen-text"><div class="listen-en">' + esc(s[0]) + '</div>' +
-        '<div class="listen-zh" id="lzh' + i + '" hidden>' + esc(s[1]) + '</div></div>' +
-        '<button class="btn btn-ghost btn-sm" data-act="reveal-s" data-i="' + i + '">中文</button></div>').join('') + '</div>';
+    body.innerHTML = '<p class="muted" style="line-height:1.8;margin-bottom:6px">先听英文并尝试复述，原文默认隐藏，听完再点「查看原文」核对。建议每句跟读 2 遍，注意重音与连读。</p>' +
+      '<p class="muted" style="line-height:1.8;margin-bottom:10px">如果没有声音，请到「设置」点「测试发音」，系统会自动切换到在线发音。</p>' +
+      listenRateHtml() +
+      '<div class="listen-list">' + ls.map((s, i) =>
+        '<div class="listen-item">' +
+        '<button class="btn btn-soft btn-sm" data-act="listen-play" data-i="' + i + '">播放</button>' +
+        '<div class="listen-text"><div class="listen-en" id="letext' + i + '" hidden>' + esc(s[0]) + '</div>' +
+        '<div class="listen-zh" id="lzh' + i + '" hidden>' + esc(s[1]) + '</div></div></div>' +
+        '<div class="listen-extra">' + listenToolsHtml(i, !!s[1]) + listenNoteHtml(i) + '</div>').join('') + '</div>';
     document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="study-finish">完成本模块</button>';
     body.scrollTop = 0;
+  }
+
+  /* 记录没听懂的句子、原因与生词，纳入复习计划 */
+  function saveListenNote(i) {
+    const en = (STUDY.lTexts || [])[i] || '';
+    const zh = (STUDY.lZh || [])[i] || '';
+    if (!en) { toast('这句还没有原文，无法记录'); return; }
+    const reason = (STUDY.lnReason || {})[i] || '未标注原因';
+    const inp = document.getElementById('lewords' + i);
+    const raw = inp ? inp.value : '';
+    const words = String(raw).split(/[,，;；\s]+/).map((x) => x.trim()).filter(Boolean).slice(0, 12);
+    if (!S.listenNotes) S.listenNotes = {};
+    const key = 'ln:' + qKey(en);
+    const prev = S.listenNotes[key];
+    const now = Date.now();
+    S.listenNotes[key] = Object.assign({}, prev || {}, {
+      key: key, en: en, zh: zh, reason: reason, words: words,
+      day: STUDY.day || 0, wrong: ((prev && prev.wrong) || 0) + 1,
+      createdAt: (prev && prev.createdAt) || now, last: now, due: now, box: 0
+    });
+    /* 生词加入词汇复习队列；词库里没有的词仍保留在听力记录里 */
+    words.forEach((w) => {
+      const id = String(w).toLowerCase().replace(/[^a-z'-]/g, '');
+      if (!id) return;
+      const rec = S.words[id] || (S.words[id] = { seen: 0 });
+      rec.seen = Math.max(1, rec.seen || 0);
+      rec.due = now;
+      if (!rec.first) rec.first = now;
+      rec.last = now;
+      if (rec.box == null) rec.box = 0;
+    });
+    save();
+    const msg = document.getElementById('lenote-msg' + i);
+    if (msg) msg.textContent = '已加入复习计划' + (words.length ? '（' + words.length + ' 个生词）' : '');
+    if (inp) inp.value = '';
   }
 
   function renderPractice() {
@@ -4869,6 +5495,7 @@
     const T = MONTH_TEST;
     const mcqOk = countQuiz('t1', T.mcq);
     let trOk = 0;
+    const trAnswers = [];
     T.tr.forEach((it, i) => {
       const inp = document.getElementById('tr' + i);
       const val = (inp && inp.value ? inp.value : '').toLowerCase();
@@ -4876,21 +5503,29 @@
       if (good) trOk++;
       else recordTransMistake(it);
       if (inp) inp.className = 'tr-input ' + (good ? 'ok' : 'no');
+      trAnswers.push({ q: it[0], ref: it[1], user: inp ? inp.value : '' });
     });
+    /* 保存翻译与写作原文，交卷后仍可供 AI 审查 */
+    const writeBox = document.getElementById('testWrite');
+    STUDY.examTr = trAnswers;
+    STUDY.examWrite = writeBox ? writeBox.value : '';
     const readOk = countQuiz('t3', T.read.q);
     const listenOk = countQuiz('t4', T.listen.q);
-    const collect = function (prefix, items, skill, topic) {
+    const collect = function (prefix, items, skill, topic, audioOf) {
       items.forEach((it, i) => {
         const sel = document.querySelector('input[name="' + prefix + 'q' + i + '"]:checked');
         if (!sel || Number(sel.value) !== it[2]) {
-          recordGrammarMistake(it, { skill: skill, topic: topic, level: 'A2', diff: 2 });
+          recordGrammarMistake(it, { skill: skill, topic: topic, level: 'A2', diff: 2, audio: audioOf ? audioOf(it, i) : null });
         }
       });
     };
     /* 阅读、听力错题按各自技能归类，不再混进语法错题 */
     collect('t1', T.mcq, 'grammar', '综合语法');
     collect('t3', T.read.q, 'reading', '阅读理解');
-    collect('t4', T.listen.q, 'listening', '听力理解');
+    collect('t4', T.listen.q, 'listening', '听力理解', function (it) {
+      const mm = String(it[3] || '').match(/听到：(.+)/);
+      return mm ? mm[1].replace(/[。.]$/, '').trim() : null;
+    });
     let checks = 0;
     T.write.checks.forEach((c, i) => { const el = document.getElementById('wc' + i); if (el && el.checked) checks++; });
 
@@ -4945,11 +5580,35 @@
       '</div>' +
       '<p class="advice">' + esc(testAdvice(score)) + '</p>' +
       '<p class="muted" style="margin-top:12px">' + (auto ? '时间到，已自动交卷。' : '') + '本次用时 ' + fmtClock(used) + ' / 限时 60:00。答错的题已自动收进错题本，接下来会按记忆曲线安排强化。</p>' +
-      '<div style="margin-top:16px"><button class="btn btn-soft" data-act="week-to-mistakes">去错题本强化</button></div></div>';
+      '<div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-soft" data-act="week-to-mistakes">去错题本强化</button>' +
+      (aiConfigured() ? '<button class="btn btn-soft" data-act="exam-ai-review">AI 审查翻译与写作</button>' : '') +
+      '</div><div id="examAiFb" class="write-feedback"></div></div>';
     document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="close-study">返回课程</button>';
     document.getElementById('studyBody').scrollTop = 0;
   }
 
+
+  /* 月末测试交卷后：AI 审查全部中译英与写作 */
+  async function aiReviewExam(btn) {
+    if (!aiConfigured()) { toast('请先在设置里配置 AI 接口'); return; }
+    const tr = STUDY.examTr || [];
+    const write = STUDY.examWrite || '';
+    if (!tr.length && !write) { toast('没有可审查的翻译或写作'); return; }
+    const fb = document.getElementById('examAiFb');
+    if (btn) { btn.disabled = true; btn.textContent = '审查中…'; }
+    if (fb) fb.innerHTML = '<div class="wf-card">AI 正在审查…</div>';
+    const list = tr.map((x, i) => (i + 1) + ') 中文：' + x.q + '\n学生翻译：' + (x.user || '（空）') + '\n参考答案：' + x.ref).join('\n\n');
+    try {
+      const out = await aiChat([
+        { role: 'system', content: '你是严格的英语老师。审查学生的中译英和写作：逐条指出语法、时态、搭配、用词错误，给出修改和中文原因；最后给写作总体评价和 3 条改进建议。总字数不超过 600 字，不要 Markdown 表格。' },
+        { role: 'user', content: '【中译英】\n' + (list || '（无）') + '\n\n【写作】\n' + (write || '（空）') }
+      ]);
+      if (fb) fb.innerHTML = '<div class="wf-card"><b>AI 审查</b><p>' + esc(out).replace(/\n/g, '<br>') + '</p></div>';
+    } catch (e) {
+      if (fb) fb.innerHTML = '<div class="wf-card"><b>审查失败</b><p>' + esc(aiErrText(e)) + '</p></div>';
+    }
+    if (btn) { btn.disabled = false; btn.textContent = 'AI 审查翻译与写作'; }
+  }
 
   /* ================= 三级学习审核：每日 / 每周 / 阶段 ================= */
   /* 学习进度不由日历决定，而由真实掌握程度决定：
@@ -5218,9 +5877,13 @@
     /* 4. 翻译题：课程例句中译英 */
     const transN = scope === 'day' ? 2 : 4;
     const transPool = [];
+    /* 只从完整例句出中译英；对照表里是“可数 / a book”这类标签，不能当翻译题 */
     lessons.forEach((l) => {
-      (l.m.ex || []).forEach((e) => transPool.push({ zh: e[1], en: e[0], topic: l.m.t, level: lessonLevel(l.day) }));
-      (l.m.tb || []).forEach((r) => { if (r[1] && /[a-z]/i.test(r[1])) transPool.push({ zh: r[0], en: r[1], topic: l.m.t, level: lessonLevel(l.day) }); });
+      (l.m.ex || []).forEach((e) => {
+        if (e[0] && e[1] && e[0].trim().split(/\s+/).length >= 3) {
+          transPool.push({ zh: e[1], en: e[0], topic: l.m.t, level: lessonLevel(l.day) });
+        }
+      });
     });
     gateTake(transPool, transN, (x) => 'tr:' + qKey(x.zh)).forEach((x) => push({
       kind: 'trans', variant: '翻译', topic: x.topic, skill: 'writing', level: x.level, diff: 3,
@@ -5810,7 +6473,17 @@
     const t = e.target.closest('[data-act]');
     if (!t) return;
     const act = t.dataset.act;
+    /* 未登录：允许切页查看，但任何功能按钮都先要求登录 */
+    if (!isAuthed() && !AUTH_FREE_ACTS[act]) {
+      e.preventDefault();
+      openAuth('登录后即可使用该功能');
+      return;
+    }
     switch (act) {
+      case 'auth-open': openAuth(''); break;
+      case 'auth-close': closeAuth(); break;
+      case 'auth-submit': authSubmit(); break;
+      case 'auth-logout': authLogout(); break;
       case 'nav': switchView(t.dataset.view); break;
       case 'go': switchView(t.dataset.view); break;
       case 'daily': startDaily(); break;
@@ -5865,6 +6538,7 @@
         break;
       }
       case 'week-to-mistakes': closeStudy(); switchView('mistakes'); break;
+      case 'exam-ai-review': aiReviewExam(t); break;
       case 'rest-review': openLightReview(); break;
       case 'rest-light': closeStudy(); openLightReview(); break;
       case 'rest-done': markRestDone(Number(t.dataset.day)); break;
@@ -5877,19 +6551,43 @@
         break;
       }
       case 'mk-ai-reason': aiMistakeReason(t.dataset.key, t); break;
+      case 'mk-translate': aiMistakeTranslation(t.dataset.key, t); break;
+      case 'mk-intensive': startIntensive(t.dataset.key); break;
       case 'mk-merge-err': {
         const n = syncErrorFocus(t.dataset.skill, t.dataset.tag, t.dataset.topic);
-        if (n) { renderMistakes(); toast('同类错因已满 ' + n + ' 次，已并入薄弱点'); }
-        else toast('已并入薄弱点，无需重复添加');
+        if (n) { renderMistakes(); toast('同类错因已满 ' + n + ' 次，已并入专项训练'); }
+        else toast('该错因已在专项训练中');
         break;
       }
       case 'mk-practice': startMistakePractice(); break;
+      case 'mk-grade': {
+        const cur = (STUDY.mItems || [])[STUDY.mIndex || 0];
+        if (cur && cur.mode === 'self') {
+          const ta = document.getElementById('meself' + (STUDY.mIndex || 0));
+          if (!ta || !ta.value.trim()) { toast('先写出你的句子；不会写可以点「不会写，看参考」'); break; }
+        }
+        gradeMistakeItem(STUDY.mIndex || 0);
+        renderMistakePractice();
+        break;
+      }
+      case 'mk-giveup': {
+        const gi = Number(t.dataset.i);
+        if (!STUDY.selfOk) STUDY.selfOk = {};
+        STUDY.selfOk[gi] = false;
+        gradeMistakeItem(gi);
+        renderMistakePractice();
+        break;
+      }
+      case 'mk-ai-check': aiCheckSelf(Number(t.dataset.i), t); break;
+      case 'mk-next': STUDY.mIndex = (STUDY.mIndex || 0) + 1; renderMistakePractice(); break;
       case 'mk-submit': submitMistakePractice(); break;
       case 'mk-again': startMistakePractice(); break;
       case 'mk-say': {
         const it = (STUDY.mItems || [])[Number(t.dataset.i)];
-        if (it && it.audio) speak(it.audio);
-        else if (it && it.w) speak(it.w.word);
+        const text = (it && (it.audio || (it.m && it.m.audio) || (it.m && it.m.kind === 'l' ? listenAudioFor(it.m.q) : ''))) || '';
+        if (text) playListen(text, -1, false);
+        else if (it && it.w) playListen(it.w.word, -1, false);
+        else toast('这道题没有保存录音，去听力训练重做一次即可补上');
         break;
       }
       case 'mk-self': {
@@ -5925,10 +6623,82 @@
       }
       case 'focus-start': openFocus(t.dataset.key); break;
       case 'focus-submit': submitFocus(); break;
-      case 'play-s': if (STUDY.meta && STUDY.meta.ls) speak(STUDY.meta.ls[Number(t.dataset.i)][0]); break;
-      case 'play-q': { const it = (STUDY.quizItems || [])[Number(t.dataset.i)]; if (it && it[4]) speak(it[4]); break; }
-      case 'listen-submit': submitListen(); break;
+      case 'play-s': if (STUDY.meta && STUDY.meta.ls) playListen(STUDY.meta.ls[Number(t.dataset.i)][0], Number(t.dataset.i), false); break;
+      case 'play-q': { const it = (STUDY.quizItems || [])[Number(t.dataset.i)]; if (it && it[4]) playListen(it[4], -1, false); break; }
+      case 'listen-submit': listenStop(); submitListen(); break;
       case 'listen-again': renderListen(); break;
+      case 'listen-rate': {
+        const v = Number(t.dataset.v);
+        S.listenRate = v;
+        save(true);
+        t.parentElement.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === t));
+        /* 正在单句循环时，按新速度立即重播 */
+        if (STUDY.listenLoop >= 0) playListen((STUDY.lTexts || [])[STUDY.listenLoop], STUDY.listenLoop, true);
+        break;
+      }
+      case 'listen-play': {
+        const i = Number(t.dataset.i);
+        if (STUDY.listenLoop === i) { listenStop(); }
+        playListen((STUDY.lTexts || [])[i], i, false);
+        break;
+      }
+      case 'listen-loop': {
+        const i = Number(t.dataset.i);
+        if (STUDY.listenLoop === i) {
+          listenStop();
+          t.classList.remove('on');
+          t.textContent = '单句循环';
+        } else {
+          listenStop();
+          STUDY.listenLoop = i;
+          const box = t.parentElement;
+          if (box) box.querySelectorAll('[data-act="listen-loop"]').forEach((b) => {
+            b.classList.remove('on');
+            b.textContent = '单句循环';
+          });
+          t.classList.add('on');
+          t.textContent = '停止循环';
+          playListen((STUDY.lTexts || [])[i], i, true);
+        }
+        break;
+      }
+      case 'listen-transcript': {
+        const i = Number(t.dataset.i);
+        const el = document.getElementById('letext' + i);
+        if (el) { el.hidden = !el.hidden; t.textContent = el.hidden ? '查看原文' : '隐藏原文'; }
+        break;
+      }
+      case 'listen-note': {
+        const el = document.getElementById('lenote' + t.dataset.i);
+        if (el) el.hidden = !el.hidden;
+        break;
+      }
+      case 'listen-reason': {
+        const i = Number(t.dataset.i);
+        if (!STUDY.lnReason) STUDY.lnReason = {};
+        STUDY.lnReason[i] = t.dataset.v;
+        t.parentElement.querySelectorAll('.ln-chip').forEach((b) => b.classList.toggle('on', b === t));
+        break;
+      }
+      case 'listen-save-note': saveListenNote(Number(t.dataset.i)); break;
+      case 'ln-play': {
+        const n = S.listenNotes && S.listenNotes[t.dataset.key];
+        if (n) playListen(n.en, -1, false);
+        break;
+      }
+      case 'ln-done': {
+        const n = S.listenNotes && S.listenNotes[t.dataset.key];
+        if (n) {
+          const box = Math.min(5, (n.box || 0) + 1);
+          const days = [1, 2, 4, 7, 15][Math.min(box - 1, 4)];
+          n.box = box;
+          n.due = Date.now() + days * DAY;
+          save();
+          toast('已安排 ' + days + ' 天后复习');
+          renderReview();
+        }
+        break;
+      }
       case 'reveal-s': { const el = document.getElementById('lzh' + t.dataset.i); if (el) el.hidden = !el.hidden; break; }
       case 'play-t': if (MONTH_TEST) speak(MONTH_TEST.listen.ls[Number(t.dataset.i)][0]); break;
       case 'reveal-t': { const el = document.getElementById('thz' + t.dataset.i); if (el) el.hidden = !el.hidden; break; }
@@ -6021,9 +6791,22 @@
     }
   });
 
+  /* 展开错题详情时，若已配置 AI，自动补全中文翻译（只翻译一次并缓存） */
+  document.addEventListener('toggle', function (e) {
+    const d = e.target;
+    if (!d || !d.classList || !d.classList.contains('mk-detail') || !d.open) return;
+    if (!isAuthed()) return;
+    const btn = d.querySelector('[data-act="mk-translate"]');
+    if (!btn || !aiConfigured()) return;
+    const key = btn.getAttribute('data-key');
+    const m = S.mistakes && S.mistakes[key];
+    if (m && !m.zh) aiMistakeTranslation(key, btn);
+  }, true);
+
   document.addEventListener('change', function (e) {
     const id = e.target && e.target.id;
     if (id === 'importFile' && e.target.files && e.target.files[0]) {
+      if (!isAuthed()) { toast('请先登录'); e.target.value = ''; return; }
       importData(e.target.files[0]);
       e.target.value = '';
     }
@@ -6054,6 +6837,7 @@
       else if (!document.getElementById('studyMask').hidden) closeStudy();
       return;
     }
+    if (!isAuthed()) return;
     /* 词汇训练里用 ← / → 切换上一题、下一题 */
     if (SESS.active && !document.getElementById('sessionMask').hidden) {
       const tag = (e.target && e.target.tagName) || '';
@@ -6065,7 +6849,47 @@
 
   /* ================= 启动 ================= */
   function init() {
+    loadAuth();
+    /* 清理旧版把“可数/不可数”对照表当成中译英题产生的无效错题 */
+    if (!S.badTransClean) {
+      Object.keys(S.mistakes || {}).forEach((k) => {
+        const m = S.mistakes[k];
+        if (m && m.kind === 't' && (m.q === '可数' || m.q === '不可数')) delete S.mistakes[k];
+      });
+      S.badTransClean = 1;
+      save(true);
+    }
+    /* 旧版听力错题没保存录音：按题干从听力题库补录，保证错题专项能播放 */
+    if (!S.listenAudioFix) {
+      Object.keys(S.mistakes || {}).forEach((k) => {
+        const m = S.mistakes[k];
+        if (m && m.kind === 'l' && !m.audio) {
+          const a = listenAudioFor(m.q);
+          if (a) m.audio = a;
+        }
+      });
+      S.listenAudioFix = 1;
+      save(true);
+    }
+    /* 旧版“连对 3 次”掌握的数据迁移到新版 7/30/60 天抽查规则 */
+    if (!S.mistakeRuleV2) {
+      Object.keys(S.mistakes || {}).forEach((k) => {
+        const m = S.mistakes[k];
+        if (!m) return;
+        if (!m.mastered && (m.box || 0) >= 5 && (m.streak || 0) >= 3) {
+          m.mastered = true;
+          m.masterStage = 1;
+          m.due = Date.now() + 7 * DAY;
+        }
+        if (m.mastered && !m.masterStage) m.masterStage = 1;
+      });
+      S.mistakeRuleV2 = 1;
+      save(true);
+    }
     buildNav();
+    /* 启动时把已有的高频错因与薄弱知识点自动并入专项训练 */
+    autoSyncFocus();
+    updateAuthUI();
     updateShell();
     switchView('dashboard');
     if ('speechSynthesis' in window) {
@@ -6077,7 +6901,7 @@
     /* 新设备检测：没有初始化标记且本机也没有学习记录时，引导从云端恢复 */
     if (!localStorage.getItem(SYNC_INIT_KEY)) {
       if (hasLocalProgress() || syncOn()) localStorage.setItem(SYNC_INIT_KEY, '1');
-      else setTimeout(showRestorePrompt, 800);
+      else if (isAuthed()) setTimeout(showRestorePrompt, 800);
     }
   }
   init();
