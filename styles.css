@@ -957,3 +957,44 @@ a { color: var(--brand); }
 /* 训练会话：上一题 / 下一题 */
 .sess-nav { display: grid; grid-template-columns: 0.8fr 1.2fr; gap: 10px; }
 .sess-nav .btn { width: 100%; }
+
+/* ================= 本地账号（只读门禁） ================= */
+.auth-bar{position:fixed;top:76px;right:18px;z-index:95;display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:14px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 12px 30px rgba(15,23,42,.14);font-size:12.5px;color:#475569}
+.auth-mask{position:fixed;inset:0;z-index:200;background:rgba(15,23,42,.5);display:flex;align-items:center;justify-content:center;padding:20px}
+.auth-card{width:100%;max-width:420px;background:#fff;border-radius:18px;padding:22px;box-shadow:0 24px 60px rgba(15,23,42,.25)}
+.auth-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.auth-head h3{margin:0;font-size:17px}
+.auth-x{border:0;background:transparent;font-size:22px;line-height:1;color:#94a3b8;cursor:pointer;padding:0 4px}
+.auth-note{font-size:12px;color:#64748b;line-height:1.75;margin:0 0 14px}
+.auth-field{display:block;margin-bottom:12px;font-size:12.5px;color:#475569}
+.auth-field input{width:100%;margin-top:6px;padding:10px 12px;border:1px solid #dee2e6;border-radius:10px;font-size:14px;font-family:inherit}
+.auth-err{min-height:18px;margin:2px 0 8px;font-size:12.5px;color:#e03131}
+@media (max-width:760px){.auth-bar{top:auto;bottom:16px;right:12px;left:12px;justify-content:space-between}}
+
+/* 错题强化标记 */
+.mr-tag.mk-warn { color: #c92a2a; background: #fff5f5; }
+
+/* 听力倍速、原文与生词记录 */
+.listen-speed { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; color: var(--muted); }
+.listen-tools { display: flex; gap: 8px; flex-wrap: wrap; margin: 2px 0 8px; }
+.listen-tools .btn.on { background: #eef2ff; color: #3b5bdb; border-color: #c5d0ff; }
+.listen-extra { padding: 0 14px 10px; margin: -4px 0 10px; }
+.listen-transcript, .listen-en-wrap { background: #f8f9fb; border: 1px dashed var(--line); border-radius: 10px; padding: 10px 12px; font-size: 13.5px; color: #1f2d4d; line-height: 1.7; }
+.listen-note { margin-top: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fffdf7; }
+.ln-label { font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
+.ln-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.ln-chip { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 5px 12px; font-size: 12.5px; cursor: pointer; color: #495057; font-family: inherit; }
+.ln-chip.on { border-color: #3b5bdb; color: #3b5bdb; background: #eef2ff; }
+.ln-words { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; margin-bottom: 8px; font-family: inherit; }
+.ln-acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* 错题按错误类型分组 */
+.mk-group { border: 1px solid var(--line); border-radius: 12px; margin-bottom: 10px; background: #fff; overflow: hidden; }
+.mk-group > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 12px 14px; flex-wrap: wrap; }
+.mk-group > summary::-webkit-details-marker { display: none; }
+.mk-group > summary b { font-size: 14.5px; color: #1f2d4d; }
+.mk-group-meta { font-size: 12px; color: var(--muted); }
+.mk-group-arrow { margin-left: auto; font-size: 12px; color: #9aa6bc; }
+.mk-group[open] > summary { background: #f7f9fd; border-bottom: 1px solid var(--line); }
+.mk-group-body { padding: 10px 14px 4px; }
+.mk-group-body .mistake-row:last-child { border-bottom: none; }
