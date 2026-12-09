@@ -1,0 +1,5 @@
+test-syntax.js
+.trae-html-share-packages/
+node_modules/
+*.log
+*.tmp
