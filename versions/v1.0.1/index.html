@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LexiPath · 剑桥分级英语训练</title>
+  <meta name="description" content="基于 CEFR 分级与剑桥词典的英语水平测评与词汇细分训练工具" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">Lx</div>
+        <div class="brand-text">
+          <h1>LexiPath</h1>
+          <p>剑桥分级英语训练</p>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav"></nav>
+
+      <div class="side-panel">
+        <div class="side-label">当前等级</div>
+        <div class="side-level" id="sideLevel">未测评</div>
+        <div class="side-sub" id="sideSub">先完成分级测评</div>
+        <button class="btn btn-soft btn-block" id="sideTest">前往测评</button>
+      </div>
+
+      <div class="side-foot">词库与分级参考剑桥英语 CEFR 体系 · <span id="appVer">v1.0.0</span></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-text">
+          <h2 id="pageTitle">学习仪表盘</h2>
+          <p class="muted" id="pageSub">按计划分级训练，稳步提升词汇量与理解力</p>
+        </div>
+        <div class="top-right">
+          <div class="chip" id="streakChip">连续 0 天</div>
+          <div class="chip chip-brand" id="levelChip">未分级</div>
+          <div class="chip" id="verChip" data-act="go" data-view="settings" style="cursor:pointer">v1.0.1</div>
+        </div>
+      </header>
+
+      <div class="views" id="views">
+        <section class="view" id="view-goal"></section>
+        <section class="view active" id="view-dashboard"></section>
+        <section class="view" id="view-course"></section>
+        <section class="view" id="view-gate"></section>
+        <section class="view" id="view-test"></section>
+        <section class="view" id="view-profile"></section>
+        <section class="view" id="view-train"></section>
+        <section class="view" id="view-ai"></section>
+        <section class="view" id="view-review"></section>
+        <section class="view" id="view-mistakes"></section>
+        <section class="view" id="view-words"></section>
+        <section class="view" id="view-report"></section>
+        <section class="view" id="view-settings"></section>
+      </div>
+    </main>
+  </div>
+
+  <div class="mask" id="sessionMask" hidden>
+    <div class="session" role="dialog" aria-modal="true" aria-label="训练会话">
+      <div class="session-head">
+        <div class="session-head-left">
+          <span class="session-tag" id="sessionTag">训练</span>
+          <h3 id="sessionTitle">单词训练</h3>
+        </div>
+        <div class="session-head-right">
+          <span class="timer-chip" id="sessTimer" hidden>00:00</span>
+          <span class="session-count" id="sessCount"></span>
+          <button class="icon-btn" data-act="close-session" aria-label="关闭训练">&#10005;</button>
+        </div>
+      </div>
+      <div class="bar"><div class="bar-fill" id="sessBar"></div></div>
+      <div class="session-body" id="sessionBody"></div>
+      <div class="session-foot" id="sessionFoot"></div>
+    </div>
+  </div>
+
+  <div class="mask" id="wordMask" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-label="单词详情">
+      <button class="icon-btn modal-close" data-act="close-word" aria-label="关闭">&#10005;</button>
+      <div id="wordModalBody"></div>
+    </div>
+  </div>
+
+  <div class="mask" id="studyMask" hidden>
+    <div class="study" role="dialog" aria-modal="true" aria-label="学习模块">
+      <div class="study-head">
+        <div>
+          <span class="session-tag" id="studyTag">COURSE</span>
+          <h3 id="studyTitle">语法课</h3>
+        </div>
+        <div class="session-head-right">
+          <span class="timer-chip" id="studyTimer" hidden>00:00</span>
+          <button class="icon-btn" data-act="close-study" aria-label="关闭">&#10005;</button>
+        </div>
+      </div>
+      <div class="study-body" id="studyBody"></div>
+      <div class="study-foot" id="studyFoot"></div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+
+  <script src="data.js"></script>
+  <script src="course-words.js"></script>
+  <script src="course-1.js"></script>
+  <script src="course-2.js"></script>
+  <script src="course-plan.js"></script>
+  <script src="course-drills.js"></script>
+  <script src="assessment-bank.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

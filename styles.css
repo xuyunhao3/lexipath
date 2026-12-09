@@ -998,3 +998,6 @@ a { color: var(--brand); }
 .mk-group[open] > summary { background: #f7f9fd; border-bottom: 1px solid var(--line); }
 .mk-group-body { padding: 10px 14px 4px; }
 .mk-group-body .mistake-row:last-child { border-bottom: none; }
+
+/* 版本选择下拉框 */
+.ver-select { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; background: #fff; color: #1f2d4d; font-family: inherit; }

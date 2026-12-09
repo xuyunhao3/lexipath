@@ -50,9 +50,10 @@
   WORDS.forEach((w) => { if (TOPICS.indexOf(w.topic) === -1) TOPICS.push(w.topic); });
 
   /* ================= 版本 ================= */
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.0.1';
   /* 历史版本清单：回退时跳转到对应静态快照（同一域名，共用本机学习数据） */
   const APP_VERSIONS = [
+    { version: '1.0.1', date: '2026-12-09', notes: '顶部显示版本号；设置页新增版本号下拉框，可直接选择版本回退', path: '/versions/v1.0.1/index.html' },
     { version: '1.0.0', date: '2026-12-09', notes: '首个正式版本：本地账号、Gist 同步、错题 7/30/60 天抽查、专项训练、听力倍速与精听、AI 审查、错题分组', path: '/versions/v1.0.0/index.html' }
   ];
 
@@ -1050,6 +1051,8 @@
     document.getElementById('sideTest').textContent = lv ? '重新测评' : '前往测评';
     const av = document.getElementById('appVer');
     if (av) av.textContent = 'v' + APP_VERSION;
+    const vc = document.getElementById('verChip');
+    if (vc) vc.textContent = 'v' + APP_VERSION;
   }
 
   function switchView(name) {
@@ -2958,6 +2961,15 @@
       <div class="card" style="max-width:760px;margin-top:18px">
         <div class="card-head"><h3>版本记录与回退</h3><span class="hint">当前 v${APP_VERSION}</span></div>
         <p class="hint" style="margin-bottom:10px">学习数据保存在本机，切换版本不会丢数据；但旧版本可能读不懂新版本字段，回退前建议先在下方「导出」备份一次。</p>
+        ${(() => {
+          const older = APP_VERSIONS.filter((v) => v.version !== APP_VERSION && v.path);
+          return older.length
+            ? '<div class="settings-row"><div><h4>回退到指定版本</h4><p>选择版本号后点回退，页面会重新加载为该版本</p></div>' +
+              '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><select id="verSelect" class="ver-select">' +
+              older.map((v) => '<option value="' + esc(v.path) + '">v' + esc(v.version) + '</option>').join('') +
+              '</select><button class="btn btn-soft btn-sm" data-act="ver-rollback">回退</button></div></div>'
+            : '<p class="hint" style="margin-bottom:10px">暂无更早版本；发布下一版后这里会出现版本下拉框。</p>';
+        })()}
         ${APP_VERSIONS.slice().reverse().map((v) => '<div class="list-row"><div><b>v' + esc(v.version) + '</b>' +
           '<div class="muted">' + esc(v.date || '') + ' · ' + esc(v.notes || '') + '</div></div>' +
           (v.version === APP_VERSION
@@ -6751,6 +6763,13 @@
         const p = t.dataset.path;
         if (!p) break;
         if (confirm('切换到旧版本会重新加载页面。\n\n学习数据保存在本机，不会丢失；但旧版本可能无法识别新版本的数据字段。\n\n建议先导出备份。确定继续？')) location.href = p;
+        break;
+      }
+      case 'ver-rollback': {
+        const sel = document.getElementById('verSelect');
+        const p = sel ? sel.value : '';
+        if (!p) break;
+        if (confirm('确定回退到 ' + (sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : '该版本') + '？\n\n学习数据保存在本机；回退前建议先导出备份。')) location.href = p;
         break;
       }
       case 'cfg-edit': CFG_EDIT[t.dataset.cfg] = true; renderSettings(); break;
