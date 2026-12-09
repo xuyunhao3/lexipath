@@ -50,11 +50,11 @@
   WORDS.forEach((w) => { if (TOPICS.indexOf(w.topic) === -1) TOPICS.push(w.topic); });
 
   /* ================= 版本 ================= */
-  const APP_VERSION = '1.0.1';
-  /* 历史版本清单：回退时跳转到对应静态快照（同一域名，共用本机学习数据） */
+  const APP_VERSION = '1.0.2';
+  /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
-    { version: '1.0.1', date: '2026-12-09', notes: '顶部显示版本号；设置页新增版本号下拉框，可直接选择版本回退', path: '/versions/v1.0.1/index.html' },
-    { version: '1.0.0', date: '2026-12-09', notes: '首个正式版本：本地账号、Gist 同步、错题 7/30/60 天抽查、专项训练、听力倍速与精听、AI 审查、错题分组', path: '/versions/v1.0.0/index.html' }
+    { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
+    { version: '1.0.0', path: '/versions/v1.0.0/index.html' }
   ];
 
   /* ================= 存储 ================= */
@@ -65,6 +65,7 @@
       course: { day: 1, done: {}, writing: {}, test: null, quiz: {} },
       profile: {}, profileHistory: [], focus: {}, plan: null, recentQ: [],
       gate: { ver: 1, days: {}, weeks: {}, stages: {} }, dailyLog: {},
+      perf: {}, writeLog: [], speakLog: [], resume: null, metrics: {},
       ai: { baseUrl: 'https://api.siliconflow.cn/v1', apiKey: '', model: 'Qwen/Qwen2.5-7B-Instruct' },
       sync: { token: '', gistId: '', user: '', lastSyncAt: 0 },
       repo: { path: '', branch: 'main', token: '', lastBackupAt: 0 },
@@ -94,6 +95,11 @@
         if (!st.plan24.startDate) st.plan24.startDate = todayStr();
         if (!st.plan24.monthly || typeof st.plan24.monthly !== 'object') st.plan24.monthly = {};
         if (!st.repo || typeof st.repo !== 'object') st.repo = { path: '', branch: 'main', token: '', lastBackupAt: 0 };
+        if (!st.perf || typeof st.perf !== 'object') st.perf = {};
+        if (!Array.isArray(st.writeLog)) st.writeLog = [];
+        if (!Array.isArray(st.speakLog)) st.speakLog = [];
+        if (!st.metrics || typeof st.metrics !== 'object') st.metrics = {};
+        if (!('resume' in st)) st.resume = null;
         if (typeof st.updatedAt !== 'number') st.updatedAt = 0;
         return st;
       }
@@ -176,6 +182,16 @@
 
   /* 连续答对 5 次后进入「已掌握」，之后按 7 / 30 / 60 天低频抽查 */
   function isMastered(m) { return !!m.mastered || ((m.box || 0) >= 5 && (m.streak || 0) >= 5); }
+  /* 单题掌握度 0–100：间隔轮次 55 + 连对 25 + 变式验证 20
+     掌握度用于区分「完成任务/点过一遍」和「真正掌握」。 */
+  function mistakeMastery(m) {
+    if (!m) return 0;
+    if (isMastered(m)) return 100;
+    const box = Math.min(5, m.box || 0) / 5 * 55;
+    const streak = Math.min(5, m.streak || 0) / 5 * 25;
+    const ver = m.verified ? 20 : 0;
+    return Math.round(box + streak + ver);
+  }
   function mistakeList() {
     if (!S.mistakes) S.mistakes = {};
     return Object.keys(S.mistakes).map((k) => S.mistakes[k]);
@@ -201,20 +217,30 @@
       /* 已掌握的题一旦又答错，立刻退回错题本 */
       old.mastered = false;
       old.masterStage = 0;
+      old.verified = false;
+      old.needVariant = false;
       Object.assign(old, e);
     } else {
-      S.mistakes[e.key] = Object.assign({ box: 0, due: now, last: now, wrong: 1, right: 0, streak: 0, wrongStreak: 1 }, e);
+      S.mistakes[e.key] = Object.assign({ box: 0, due: now, last: now, wrong: 1, right: 0, streak: 0, wrongStreak: 1, verified: false, needVariant: false, variants: 0 }, e);
     }
     /* 新错题先并入专项判断，再统一保存 */
     autoSyncFocus(true);
     S.planDirty = true;
     save();
   }
-  function mistakeResult(key, ok) {
+  function mistakeResult(key, ok, opt) {
     const m = S.mistakes && S.mistakes[key];
     if (!m) return;
     logReviewEvent(ok);
+    recordPractice(m.skill || 'grammar', m.topic, ok);
     m.last = Date.now();
+    /* 变式题答对才算真正理解：原题答对只算「记住答案」，隔天还要用新题验证 */
+    if (ok && opt && opt.variant) {
+      m.verified = true;
+      m.verifiedAt = Date.now();
+      m.variants = (m.variants || 0) + 1;
+      m.needVariant = false;
+    }
     if (ok) {
       m.right = (m.right || 0) + 1;
       m.streak = (m.streak || 0) + 1;
@@ -225,6 +251,10 @@
         m.due = Date.now() + (m.masterStage === 2 ? 30 : m.masterStage >= 3 ? 60 : 7) * DAY;
       } else {
         m.box = Math.min(5, (m.box || 0) + 1);
+        /* 原题答对但还没用变式验证过：第二天必须用同知识点新题确认 */
+        if (!opt || !opt.variant) {
+          m.needVariant = !m.verified;
+        }
         if (m.box >= 5 && m.streak >= 5) {
           m.mastered = true;
           m.masterStage = 1;
@@ -232,7 +262,8 @@
         } else {
           const base = MISTAKE_INTERVALS[Math.min(m.box, MISTAKE_INTERVALS.length - 1)];
           const f = m.streak >= 2 ? 1.5 : 1;
-          m.due = Date.now() + Math.max(1, Math.round(base * f)) * DAY;
+          const days = m.needVariant ? Math.min(1, base || 1) : Math.max(1, Math.round(base * f));
+          m.due = Date.now() + Math.max(1, days) * DAY;
         }
       }
     } else {
@@ -242,6 +273,8 @@
       m.box = 0;
       m.mastered = false;
       m.masterStage = 0;
+      m.verified = false;
+      m.needVariant = false;
       m.due = Date.now();
     }
   }
@@ -385,11 +418,19 @@
     };
     speak(t, listenRate(), again);
   }
+  function listenRateHint() {
+    const acc = perfAccuracy('listening', 14);
+    const lv = skillTargetLevel('listening');
+    if (acc == null) return '听力档位 ' + lv + '；先从 0.8× 精听，听清每个词再提速';
+    if (acc >= 85) return '听力档位 ' + lv + '，最近正确率 ' + acc + '%，可以试 1.2×';
+    if (acc < 60) return '听力档位 ' + lv + '，最近正确率 ' + acc + '%，建议 0.6×/0.8× 逐句精听';
+    return '听力档位 ' + lv + '，最近正确率 ' + acc + '%，建议 0.8×–1.0×';
+  }
   function listenRateHtml() {
     const cur = listenRate();
     return '<div class="listen-speed"><span>播放速度</span><div class="seg small">' +
       [0.6, 0.8, 1, 1.2].map((r) => '<button data-act="listen-rate" data-v="' + r + '" class="' + (cur === r ? 'on' : '') + '">' + (r === 1 ? '1.0×' : r + '×') + '</button>').join('') +
-      '</div><span class="hint">可反复播放；点「单句循环」反复听同一句</span></div>';
+      '</div><span class="hint">' + esc(listenRateHint()) + '</span></div>';
   }
   function listenToolsHtml(i, hasZh) {
     return '<div class="listen-tools">' +
@@ -629,6 +670,143 @@
     return out.sort((a, b) => a.pct - b.pct || b.total - a.total).slice(0, n || 6);
   }
 
+  /* ================= 六维能力引擎 ================= */
+  /* 每项能力同时保留两条证据：测评分数（低频、标准化）和日常练习正确率（高频、真实）。
+     两者分开记录，合成后才作为「这项能力到底怎么样」的判断依据。 */
+  function perfOf(id) {
+    if (!S.perf || typeof S.perf !== 'object') S.perf = {};
+    if (!S.perf[id]) S.perf[id] = { right: 0, total: 0, topics: {}, daily: {} };
+    const p = S.perf[id];
+    if (!p.topics) p.topics = {};
+    if (!p.daily) p.daily = {};
+    return p;
+  }
+  /* 每次真实作答都会调用：记录分项正确率、知识点正确率与每日趋势 */
+  function recordPractice(skill, topic, ok) {
+    if (!skill || !SKILL_BY_ID[skill]) return;
+    const p = perfOf(skill);
+    p.right += ok ? 1 : 0;
+    p.total += 1;
+    const t = topic || '综合练习';
+    const o = p.topics[t] || (p.topics[t] = { right: 0, total: 0 });
+    o.right += ok ? 1 : 0;
+    o.total += 1;
+    const ds = todayStr();
+    const d = p.daily[ds] || (p.daily[ds] = { right: 0, total: 0 });
+    d.right += ok ? 1 : 0;
+    d.total += 1;
+    const keys = Object.keys(p.daily).sort();
+    if (keys.length > 30) keys.slice(0, keys.length - 30).forEach((k) => { delete p.daily[k]; });
+  }
+  function perfAccuracy(id, days) {
+    const p = S.perf && S.perf[id];
+    if (!p || !p.total) return null;
+    if (!days) return Math.round((p.right / p.total) * 100);
+    const cut = addDaysStr(todayStr(), -days + 1);
+    let r = 0; let t = 0;
+    Object.keys(p.daily || {}).forEach((k) => { if (k >= cut) { r += p.daily[k].right; t += p.daily[k].total; } });
+    return t ? Math.round((r / t) * 100) : null;
+  }
+  /* 最近 7 天与再往前 7 天的正确率差，用于能力趋势 */
+  function perfTrend(id) {
+    const p = S.perf && S.perf[id];
+    if (!p || !p.daily) return null;
+    const cur = addDaysStr(todayStr(), -6);
+    const prev = addDaysStr(todayStr(), -13);
+    let a = 0; let at = 0; let b = 0; let bt = 0;
+    Object.keys(p.daily).forEach((k) => {
+      if (k >= cur) { a += p.daily[k].right; at += p.daily[k].total; }
+      else if (k >= prev) { b += p.daily[k].right; bt += p.daily[k].total; }
+    });
+    if (!at || !bt) return null;
+    return Math.round((a / at) * 100) - Math.round((b / bt) * 100);
+  }
+  /* 综合掌握度：测评 60% + 日常 40%；只有其中一项时直接使用该项 */
+  function skillComposite(id) {
+    const p = S.profile && S.profile[id];
+    const pa = perfAccuracy(id);
+    const ps = p && p.level ? p.score : null;
+    if (ps == null && pa == null) return null;
+    if (ps == null) return pa;
+    if (pa == null) return ps;
+    return Math.round(ps * 0.6 + pa * 0.4);
+  }
+  function skillCompositeLevel(id) {
+    const c = skillComposite(id);
+    return c == null ? null : levelFromPercent(c);
+  }
+  /* 动态难度：最近正确率高就上调一档，低就下调一档，避免一直做太简单或太难的题 */
+  function skillTargetLevel(id) {
+    let idx = 0;
+    const p = S.profile && S.profile[id];
+    if (p && p.level) idx = LEVELS.indexOf(p.level);
+    else if (S.level) idx = LEVELS.indexOf(S.level);
+    const acc = perfAccuracy(id, 14);
+    const n = (S.perf && S.perf[id] && S.perf[id].total) || 0;
+    if (acc != null && n >= 12) {
+      if (acc >= 85) idx += 1;
+      else if (acc < 55) idx -= 1;
+    }
+    return LEVELS[clamp(idx, 0, 5)];
+  }
+  function skillTargetDiff(id) { return clamp(LEVELS.indexOf(skillTargetLevel(id)) + 1, 1, 6); }
+  /* 自适应抽题：目标档 70%、低一档 20%、高一档 10%，不足时用相近难度补齐 */
+  function pickAdaptive(pool, targetDiff, n, diffOf) {
+    const d = diffOf || ((x) => (x && x.diff != null ? x.diff : 3));
+    const groups = { near: [], low: [], high: [] };
+    (pool || []).forEach((x) => {
+      const v = d(x);
+      if (v === targetDiff) groups.near.push(x);
+      else if (v < targetDiff) groups.low.push(x);
+      else groups.high.push(x);
+    });
+    const nNear = Math.max(1, Math.round(n * 0.7));
+    const nLow = Math.round(n * 0.2);
+    const out = [];
+    const take = (arr, k) => {
+      shuffle(arr).forEach((x) => { if (out.length < n && k > 0 && out.indexOf(x) === -1) { out.push(x); k--; } });
+    };
+    take(groups.near, nNear);
+    take(groups.low, nLow);
+    take(groups.high, n - out.length);
+    if (out.length < n) take(groups.near.concat(groups.low, groups.high), n - out.length);
+    return out.slice(0, n);
+  }
+  /* 单项诊断：等级、测评/日常两条证据、趋势、建议难度、最弱知识点 */
+  function skillDiagnosis(id) {
+    const sk = SKILL_BY_ID[id];
+    const p = S.profile && S.profile[id];
+    const perf = S.perf && S.perf[id];
+    const topics = [];
+    const merge = (obj) => Object.keys(obj || {}).forEach((t) => {
+      const o = obj[t];
+      if (!o || !o.total || o.total < 2) return;
+      const ex = topics.find((x) => x.topic === t);
+      if (ex) { ex.right += o.right; ex.total += o.total; }
+      else topics.push({ topic: t, right: o.right, total: o.total });
+    });
+    merge(p && p.topics);
+    merge(perf && perf.topics);
+    const weak = topics.map((x) => ({ topic: x.topic, pct: Math.round((x.right / x.total) * 100), total: x.total }))
+      .filter((x) => x.pct < 80).sort((a, b) => a.pct - b.pct || b.total - a.total).slice(0, 3);
+    const score = skillComposite(id);
+    return {
+      id: id, name: sk.name, score: score, level: skillCompositeLevel(id),
+      assessed: !!(p && p.level), assessScore: p && p.level ? p.score : null,
+      practice: perfAccuracy(id), practiceN: perf ? perf.total : 0, trend: perfTrend(id),
+      targetLevel: skillTargetLevel(id), targetDiff: skillTargetDiff(id), weak: weak
+    };
+  }
+  function abilityReport() {
+    const list = SKILLS.map((s) => skillDiagnosis(s.id));
+    const scored = list.filter((x) => x.score != null);
+    return {
+      list: list, assessed: list.filter((x) => x.assessed).length,
+      weakest: scored.slice().sort((a, b) => (a.score || 0) - (b.score || 0))[0] || null,
+      strongest: scored.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0] || null
+    };
+  }
+
   /* ================= 近期题目去重 ================= */
   /* 同一道题 3 天内不重复出现；变式题从同知识点其他题目中抽取 */
   const RECENT_DAYS = 3;
@@ -769,17 +947,17 @@
   }
 
   /* ================= 每日学习计划 ================= */
-  const PLAN_TOTAL_MIN = 30;
-  const BUSY_MIN = 15;
-  const PLAN_VERSION = 10;
-  const DAILY_MIN_REQUIRED = 30; /* 每日有效学习时长硬门槛：至少 30 分钟 */
+  const PLAN_TOTAL_MIN = 45;
+  const BUSY_MIN = 30;
+  const PLAN_VERSION = 11;
+  const DAILY_MIN_REQUIRED = 45; /* 每日有效学习时长硬门槛：普通模式 45 分钟，忙碌模式 30 分钟 */
 
-  /* 每日 30 分钟模板：主线 12 + 词汇 5 + 听力 5 + 巩固 8 */
+  /* 每日 45 分钟模板：主线 18 + 词汇 8 + 听力 8 + 巩固 11；写作按天隔日插入 */
   const MODULE_META = {
-    g: { name: '主线课程', min: 12, desc: '当天知识点讲解 + 核心练习' },
-    v: { name: '词汇', min: 5, desc: '4–6 个新词 + 旧词复习' },
-    l: { name: '听力', min: 5, desc: '1–2 段短音频 + 理解题' },
-    p: { name: '巩固练习', min: 8, desc: '改错 / 造句 / 翻译 / 短文' }
+    g: { name: '主线课程', min: 18, desc: '当天知识点讲解 + 核心练习' },
+    v: { name: '词汇', min: 8, desc: '新词 + 旧词复习' },
+    l: { name: '听力', min: 8, desc: '短音频精听 + 理解题' },
+    p: { name: '巩固练习', min: 11, desc: '改错 / 造句 / 翻译 / 短文' }
   };
   const MODULE_ORDER = ['g', 'v', 'l', 'p'];
 
@@ -817,7 +995,7 @@
   }
 
   /* 核心任务（课程模块 / 到期复习 / 本周复习 / 测验）不允许跳过，是当天达标的底线 */
-  const CORE_TASK_TYPES = { module: 1, course: 1, quiz: 1, mk: 1, word: 1, review: 1 };
+  const CORE_TASK_TYPES = { module: 1, course: 1, quiz: 1, mk: 1, word: 1, review: 1, write: 1 };
   function planTaskIsCore(t) { return !!(t && CORE_TASK_TYPES[t.type]); }
   /* 任务是否已处理完（完成或主动跳过），用于进度统计与顺序解锁 */
   function planTaskResolved(t) { return !!(t && (t.skipped || planTaskIsDone(t))); }
@@ -836,6 +1014,10 @@
       return !!(f && f.done);
     }
     if (t.type === 'mk') return !!t.done || mistakeDue().length === 0;
+    if (t.type === 'write') {
+      const today = todayStr();
+      return !!t.done || (Array.isArray(S.writeLog) && S.writeLog.some((x) => dateStr(new Date(x.date)) === today));
+    }
     if (t.type === 'word') return !!t.done || dueWords().length === 0;
     if (t.type === 'review') return !!t.done || (weekNewWords().length === 0 && weekMistakes().length === 0 && hasWeekWriting());
     return !!t.done;
@@ -895,17 +1077,24 @@
 
     /* 3. 今日课程模块（按科学顺序拆成独立步骤） */
     if (blocks.length) {
+      const busyMinMap = { g: 9, v: 5, l: 5, p: 6 };
       blocks.forEach((bl) => {
         const m = MODULE_META[bl] || { name: '学习模块', min: 15, desc: '' };
-        const busyMin = bl === 'g' ? 6 : 3;
-        tasks.push({ id: 'module-' + bl, type: 'module', block: bl, title: m.name, sub: '第 ' + cd + ' 天 · ' + m.desc, min: busy ? busyMin : m.min, act: 'module', ref: cd });
+        tasks.push({ id: 'module-' + bl, type: 'module', block: bl, title: m.name, sub: '第 ' + cd + ' 天 · ' + m.desc, min: busy ? (busyMinMap[bl] || 5) : m.min, act: 'module', ref: cd });
+      });
+      /* 写作不能长期缺失：学习日自动插入写作输出任务 */
+      const wroteToday = Array.isArray(S.writeLog) && S.writeLog.some((x) => dateStr(new Date(x.date)) === todayStr());
+      tasks.push({
+        id: 'write', type: 'write', title: '写作输出',
+        sub: wroteToday ? '今天已完成一次写作' : '写 3–5 句 / 一段短文 · 语法、词汇、结构反馈',
+        min: busy ? 5 : 8, act: 'write'
       });
     } else {
       /* 周测验 / 休息日 / 月末测试 / 复盘日：保留单一课程任务 */
       const bl = nextBlockOf(cd);
       const sub = p.k === 'q' ? '本周综合测验 · 20 题（语法 12 + 词汇 8）' : p.k === 'r' ? '今天只休息，不补课' : p.k === 't' ? '月末综合测试 · 100 分制' : p.k === 'v' ? '复盘与下月计划' : '按模块推进';
       const singleMin = p.k === 'q' ? 30 : p.k === 'r' ? 5 : p.k === 't' ? 60 : 30;
-      tasks.push({ id: 'course', type: 'course', title: '今日课程 · ' + (dayTitle(cd) || '学习'), sub: sub, min: busy ? 10 : singleMin, act: 'course', ref: cd, block: bl, carry: true });
+      tasks.push({ id: 'course', type: 'course', title: '今日课程 · ' + (dayTitle(cd) || '学习'), sub: sub, min: busy ? Math.min(25, singleMin) : singleMin, act: 'course', ref: cd, block: bl, carry: true });
     }
 
     /* 4. 不再安排每日综合测验：巩固交给周六周测，日常只保留 4 个 30 分钟模块 */
@@ -973,7 +1162,7 @@
     S.plan = { date: todayStr(), busy: busy, tasks: tasks };
     save();
     renderDashboard();
-    toast(busy ? '已切换到 15 分钟保底模式，只记录学习不解锁' : '已恢复 30 分钟完整计划');
+    toast(busy ? '已切换到 30 分钟忙碌模式：新课、词汇、听力、写作与到期复习都保留，只压缩单项时长' : '已恢复 45 分钟完整计划');
   }
   /* 开始第一项未处理的今日必学任务（hero “开始今日必学” 按钮） */
   function startNextPlanTask() {
@@ -1018,6 +1207,7 @@
     }
     if (t.type === 'mk') startMistakePractice();
     else if (t.type === 'word') openSession('review');
+    else if (t.type === 'write') openWriteTrain();
     else if (t.type === 'review') openWeekReview();
     else if (t.type === 'focus') {
       if (t.weak) startWeakFocus(t.topic, t.skill);
@@ -1048,6 +1238,13 @@
     document.getElementById('sideSub').textContent = ps || (lv ? LEVEL_META[lv].name + ' · ' + LEVEL_META[lv].en : '先完成六维测评');
     document.getElementById('levelChip').textContent = lv ? '综合 ' + lv : '未分级';
     document.getElementById('streakChip').textContent = '连续 ' + (S.streak.count || 0) + ' 天';
+    const rc = document.getElementById('roleChip');
+    if (rc) {
+      const admin = isAdmin();
+      rc.textContent = !isAuthed() ? '只读' : admin ? '管理员' : '普通成员';
+      rc.className = 'chip' + (admin ? ' chip-admin' : '');
+      rc.title = admin ? '管理员：可上传代码并打 tag' : (isAuthed() ? '普通成员：不能上传代码' : '未登录');
+    }
     document.getElementById('sideTest').textContent = lv ? '重新测评' : '前往测评';
     const av = document.getElementById('appVer');
     if (av) av.textContent = 'v' + APP_VERSION;
@@ -1244,18 +1441,75 @@
     </div>`;
   }
 
+  /* 最近 14 天反复出错的知识点（>=3 次），且尚未在专项队列里 */
+  function recentErrorPatterns() {
+    const map = {};
+    Object.keys(S.dailyLog || {}).forEach((ds) => {
+      const log = S.dailyLog[ds];
+      if (!log || !log.wrong) return;
+      log.wrong.forEach((w) => {
+        if (!w || !w.topic || w.skill === 'vocab') return;
+        const skill = w.skill || 'grammar';
+        const key = skill + ':' + w.topic;
+        if (!map[key]) map[key] = { topic: w.topic, skill: skill, count: 0 };
+        map[key].count++;
+      });
+    });
+    return Object.keys(map).map((k) => map[k])
+      .filter((x) => x.count >= 3 && !focusForTopic(x.skill, x.topic))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3);
+  }
   function abilityRows() {
-    return SKILLS.map((s) => {
-      const p = S.profile && S.profile[s.id];
-      const lv = p && p.level ? p.level : null;
-      const score = p ? p.score : 0;
+    const rep = abilityReport();
+    return rep.list.map((d) => {
+      const lv = d.level;
+      const score = d.score || 0;
       return `<div class="ability-row">
-        <span class="ability-name">${s.name}</span>
+        <span class="ability-name">${d.name}</span>
         ${lv ? '<span class="lv-pill lv-' + lv + '">' + lv + '</span>' : '<span class="ability-none">未测</span>'}
         <div class="bar"><div class="bar-fill" style="width:${Math.min(100, score)}%"></div></div>
         <span class="ability-score">${lv ? score : '—'}</span>
+        <span class="ability-target" title="自适应练习的目标难度">${d.score != null ? '练 ' + d.targetLevel : ''}</span>
       </div>`;
     }).join('');
+  }
+
+  /* 首页：AI 学情提醒（连续出错的点主动推送） */
+  function coachBannerHtml() {
+    const pats = recentErrorPatterns();
+    if (!pats.length) return '';
+    const first = pats[0];
+    return `<div class="card coach-banner">
+      <div class="cb-left">
+        <span class="cb-tag coach">学情提醒</span>
+        <h3>发现你在「${esc(first.topic)}」反复出错${pats.length > 1 ? '，另有 ' + (pats.length - 1) + ' 个薄弱点' : ''}</h3>
+        <p class="muted">最近记录里这个知识点错误 ${first.count} 次。系统已把它排进专项，建议先看讲解再做同知识点变式题，最后用新题验证是否真正理解。</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary" data-act="suggest-focus" data-topic="${esc(first.topic)}" data-skill="${esc(first.skill)}">开始专项</button>
+        <button class="btn btn-soft" data-act="ai-tutor">AI 学情诊断</button>
+      </div>
+    </div>`;
+  }
+  /* 断点续学：今天离开时停在哪个模块，回来一键继续 */
+  function resumeBannerHtml() {
+    const r = S.resume;
+    if (!r || r.date !== todayStr()) return '';
+    const name = MODULE_META[r.block] ? MODULE_META[r.block].name : (r.block === 'l' ? '听力' : r.block === 'p' ? '巩固练习' : '课程');
+    const done = blockState(r.day)[r.block];
+    if (done) return '';
+    return `<div class="card resume-banner">
+      <div class="cb-left">
+        <span class="cb-tag resume">断点续学</span>
+        <h3>上次停在第 ${r.day} 天 · ${esc(name)}</h3>
+        <p class="muted">不用从头开始，继续上次的位置即可；任务按天重建，昨天没做完的内容不会堆到今天。</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary" data-act="resume">继续上次</button>
+        <button class="btn btn-ghost" data-act="go" data-view="dashboard">回到今日必学</button>
+      </div>
+    </div>`;
   }
 
   /* ================= 两年总目标 ================= */
@@ -1342,7 +1596,7 @@
         '<div class="card"><div class="card-head"><h3>24 个月阶段</h3><span class="hint">长期方向</span></div>' + stageHtml + '</div>' +
         '<div class="card"><div class="card-head"><h3>本月目标与完成情况</h3><span class="hint">' + todayStr().slice(0, 7) + '</span></div>' +
           '<div class="list-row"><div><b>完成基础重建课程</b><div class="muted">20 节新课 + 4 次周测 + 1 次月测</div></div><b>' + lessonsDone + ' / ' + lessonNodes.length + ' 节</b></div>' +
-          '<div class="list-row"><div><b>保持每天 30 分钟</b><div class="muted">可拆成早中晚，时长如实记录</div></div><b>' + monthMin + ' 分钟</b></div>' +
+          '<div class="list-row"><div><b>保持每天 45 分钟</b><div class="muted">可拆成早中晚，时长如实记录</div></div><b>' + monthMin + ' 分钟</b></div>' +
           '<div class="list-row"><div><b>六项能力</b><div class="muted">每月保留一次快照用于对比</div></div><b>' + SKILLS.filter((s) => skillLevel(s.id)).length + ' / 6 已测</b></div>' +
           '<p class="hint" style="margin-top:12px">' + esc(nextDir) + '</p></div>' +
       '</div>' + evalHtml +
@@ -1380,7 +1634,7 @@
     const allDone = plan.tasks.length > 0 && !firstUndone;
     const title = S.level ? greet + '，按顺序完成今日必学即可达标' : greet + '，先做一次六维测评吧';
     const desc = S.level
-      ? '综合等级 ' + S.level + '，已测 ' + assessed + ' / 6 项能力。今日按 30 分钟模板排好：主线 12 + 词汇 5 + 听力 5 + 巩固 8，可拆成早中晚完成。'
+      ? '综合等级 ' + S.level + '，已测 ' + assessed + ' / 6 项能力。今日按 45 分钟模板排好：主线 18 + 词汇 8 + 听力 8 + 巩固 11，并自动插入写作输出，可拆成早中晚完成。'
       : '词汇、语法、听力、阅读、写作、口语分别测评，系统会告诉你具体弱在哪，而不是只给一个总等级。';
 
     const html = `
@@ -1414,6 +1668,8 @@
     </div>
 
     ${gateBannerHtml()}
+    ${resumeBannerHtml()}
+    ${coachBannerHtml()}
 
     <div class="card course-banner">
       <div class="cb-left">
@@ -1446,7 +1702,7 @@
     <div class="grid-2" style="margin-top:18px">
       <div class="card plan-card">
         <div class="card-head"><h3>今日必学 · 第 ${cd} 天</h3><span class="hint">${ps.finished} / ${ps.all} 项${ps.skipped ? ' · 已跳过 ' + ps.skipped + ' 项' : ''} · 必做约 ${coreMin} 分钟${coreMin > 30 && planOf(cd).k === 'l' ? '（含到期复习）' : ''}</span></div>
-        <p class="plan-note">每天约 30 分钟：主线 12 + 词汇 5 + 听力 5 + 巩固 8，可以拆成早中晚几段完成。到期错题、到期单词和周六的本周复习都必须完成，不能跳过；薄弱专项可以跳过。周六先复习本周新词与错题，再做周测。${plan.busy ? '当前是 15 分钟忙碌模式。' : ''}</p>
+        <p class="plan-note">每天约 45 分钟：主线 18 + 词汇 8 + 听力 8 + 巩固 11 + 写作输出，可以拆成早中晚几段完成。到期错题、到期单词、写作和周六的本周复习都必须完成，不能跳过；薄弱专项可以跳过。周六先复习本周新词与错题，再做周测。${plan.busy ? '当前是 30 分钟忙碌模式。' : ''}</p>
         ${plan.tasks.length ? plan.tasks.map(planTaskRow).join('') : '<div class="empty" style="padding:24px"><p>今天暂时没有必学任务，去训练中心自由练习吧（时长仍计入今日学习）。</p></div>'}
         <div class="pass-checks">
           <div class="pass-check-title">今日达标条件 <span class="hint">满足以下条件，才解锁下一天</span></div>
@@ -1459,10 +1715,10 @@
             <button class="btn btn-primary" data-act="gate-day">${a.passed ? '今日已达标 · 查看审核' : '提交今日审核'}</button>
             <span class="hint">${a.passed ? '第 ' + Math.min(30, cd + 1) + ' 天已解锁' : (a.busy ? '保底学习已记录，切回完整计划完成课程后才解锁' : '未达标项已标红，完成后再提交')}</span>
           </div>
-          <p class="hint" style="margin:8px 0 0">进度与时长分开记录：完成任务即算课程完成，时长如实记录、不用于凑进度。${plan.busy ? '当前是 15 分钟保底模式，只记录学习，不解锁下一天。' : ''}模块正确率 ≥ ${GATE_PASS}% 可提前结束，95% 为优秀。</p>
+          <p class="hint" style="margin:8px 0 0">进度与时长分开记录：完成任务即算课程完成，时长如实记录、不用于凑进度。${plan.busy ? '当前是 30 分钟忙碌模式，只记录学习，不解锁下一天。' : ''}模块正确率 ≥ ${GATE_PASS}% 可提前结束，95% 为优秀。</p>
         </div>
         <div class="plan-foot">
-          <button class="btn btn-ghost btn-sm" data-act="plan-busy">${plan.busy ? '恢复完整计划' : '今天很忙（15 分钟版）'}</button>
+          <button class="btn btn-ghost btn-sm" data-act="plan-busy">${plan.busy ? '恢复完整计划' : '今天很忙（30 分钟版）'}</button>
           ${due ? '<button class="btn btn-soft btn-sm" data-act="start" data-mode="review">复习 ' + due + ' 词</button>' : ''}
         </div>
       </div>
@@ -1540,10 +1796,182 @@
         <div class="list-row"><div><b>4. 时长有效才计入</b><div class="muted">只有实际答题、听音等有效活动才计时；长时间无操作会自动暂停，不刷虚假时长。</div></div></div>
       </div>
       <div class="card" style="margin-top:18px">
-        <div class="card-head"><h3>写作训练</h3><span class="hint">输出能力专项</span></div>
-        <p class="muted">按你的等级出一道写作题，写完可交给豆包逐句批改：评分、错误清单、范文一次给全。未配置 API 时可先用本地评分（字数 + 关键词覆盖）。</p>
-        <button class="btn btn-primary" data-act="write-open">开始写作训练</button>
+        <div class="card-head"><h3>输出训练</h3><span class="hint">不能只做选择题</span></div>
+        <p class="muted">写作要真正写出句子并获得语法、词汇、表达与结构反馈；口语要开口录音并复述。系统会把这些输出计入对应能力的日常表现。</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">
+          <button class="btn btn-primary" data-act="write-open">写作训练</button>
+          <button class="btn btn-soft" data-act="speak-open">口语复述</button>
+          <button class="btn btn-soft" data-act="dict-open">听力听写</button>
+          <button class="btn btn-ghost" data-act="go" data-view="profile">按能力自适应练习</button>
+        </div>
       </div>`;
+  }
+
+  /* ================= 自适应单项练习 ================= */
+  function openSkillDrill(skill) {
+    if (skill === 'vocab') { openSession('quiz'); return; }
+    if (skill === 'writing') { openWriteTrain(); return; }
+    if (skill === 'speaking') { openSpeakTrain(); return; }
+    if (skill === 'listening') { openStudy(currentDay(), 'l'); return; }
+    const bank = ((window.SKILL_BANK && window.SKILL_BANK[skill]) || []).slice();
+    if (!bank.length) { toast('该能力题库不足，先去完成测评'); return; }
+    const targetDiff = skillTargetDiff(skill);
+    const picked = pickAdaptive(bank, targetDiff, 5, (x) => x.diff);
+    if (!picked.length) { toast('该难度暂无题目'); return; }
+    trackStart();
+    STUDY.open = true;
+    STUDY.day = 0;
+    STUDY.block = 'skill';
+    STUDY.skillDrill = skill;
+    STUDY.skillItems = picked;
+    STUDY.quizPrefix = 'sd';
+    STUDY.quizItems = picked.map((x) => [x.q, x.opts.slice(), x.ans, (x.why || '') + (x.level ? '（' + x.level + '）' : '')]);
+    STUDY.quizLocked = false;
+    document.getElementById('studyTag').textContent = 'ADAPTIVE · 自适应 ' + SKILL_BY_ID[skill].name;
+    document.getElementById('studyTitle').textContent = SKILL_BY_ID[skill].name + ' · 目标 ' + skillTargetLevel(skill) + ' · 5 题';
+    document.getElementById('studyMask').hidden = false;
+    document.body.style.overflow = 'hidden';
+    renderSkillDrill();
+  }
+  function renderSkillDrill() {
+    const items = STUDY.skillItems || [];
+    const body = document.getElementById('studyBody');
+    const passages = {};
+    items.forEach((x) => { if (x.passage && !passages[x.passage]) passages[x.passage] = 1; });
+    body.innerHTML = '<p class="study-goal">按「' + SKILL_BY_ID[STUDY.skillDrill].name + '」当前档位抽题：70% 当前难度 + 20% 巩固 + 10% 拔高。做完会根据结果自动升降档。</p>' +
+      '<div class="quiz-form">' + items.map((x, i) =>
+        (x.passage ? '<div class="g-ex-item" style="margin-bottom:8px"><div class="g-ex-en">' + esc(x.passage) + '</div></div>' : '') +
+        quizItemHtml(STUDY.quizItems[i], i, 'sd')).join('') + '</div>';
+    document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="skill-drill-submit">提交练习</button>';
+    body.scrollTop = 0;
+  }
+  function submitSkillDrill() {
+    if (STUDY.quizLocked) return;
+    STUDY.quizLocked = true;
+    const items = STUDY.quizItems || [];
+    const picked = STUDY.skillItems || [];
+    const skill = STUDY.skillDrill;
+    const topic = picked[0] ? picked[0].topic : '综合';
+    const ok = gradeQuiz('sd', items, { skill: skill, topic: topic, level: skillTargetLevel(skill), diff: skillTargetDiff(skill) });
+    save();
+    const pct = Math.round((ok / Math.max(1, items.length)) * 100);
+    const d = skillDiagnosis(skill);
+    const body = document.getElementById('studyBody');
+    body.innerHTML = '<div class="done"><div class="done-ring" style="--p:' + pct + '%"><span>' + ok + '/' + items.length + '</span></div>' +
+      '<h3>' + (pct >= 80 ? '达标，难度将上调' : pct >= 60 ? '接近达标，保持当前档位' : '基础需巩固，难度将下调') + '</h3>' +
+      '<p>本次正确率 ' + pct + '%。系统按最近表现把「' + SKILL_BY_ID[skill].name + '」的目标难度调整为 <b>' + d.targetLevel + '</b>。</p>' +
+      '<div class="done-actions"><button class="btn btn-primary" data-act="close-study">返回</button>' +
+      '<button class="btn btn-soft" data-act="skill-drill" data-skill="' + skill + '">再练一组</button></div></div>';
+    document.getElementById('studyFoot').innerHTML = '';
+    body.scrollTop = 0;
+  }
+
+  /* ================= 口语复述训练 ================= */
+  const SPEAK = { rec: null, chunks: [], url: '', sec: 0, timer: null, item: null };
+  function speakBankItem() {
+    const bank = ((window.SKILL_BANK && window.SKILL_BANK.speaking) || []).slice();
+    if (!bank.length) return null;
+    const want = skillTargetLevel('speaking');
+    const same = bank.filter((x) => x.level === want);
+    const pool = same.length ? same : bank;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  function openSpeakTrain() {
+    const it = speakBankItem();
+    if (!it) { toast('口语题库未加载'); return; }
+    SPEAK.item = it;
+    SPEAK.url = '';
+    const old = document.getElementById('speakMask');
+    if (old) old.remove();
+    const mask = document.createElement('div');
+    mask.className = 'mask';
+    mask.id = 'speakMask';
+    mask.innerHTML =
+      '<div class="modal" role="dialog" aria-modal="true" style="max-width:720px;width:100%">' +
+        '<button class="icon-btn modal-close" data-act="speak-close" aria-label="关闭">&#10005;</button>' +
+        '<div class="card-head"><h3>口语复述</h3><span class="hint">' + esc(it.level || '') + ' · ' + esc(it.topic || '') + '</span></div>' +
+        '<div class="g-task" style="margin-bottom:10px"><b>任务</b><p>' + esc(it.prompt || '') + '</p></div>' +
+        '<ul class="g-points">' + (it.tips || []).map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
+        '<div class="speak-acts">' +
+          '<button class="btn btn-soft btn-sm" data-act="speak-demo">听示范</button>' +
+          '<button class="btn btn-primary btn-sm" data-act="speak-record">开始录音</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="speak-play">回放我的录音</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="speak-sample">查看参考表达</button>' +
+        '</div>' +
+        '<p class="hint" id="speakStatus">先听示范，再按住思路说 30–60 秒；录完回放，自己判断流利度。</p>' +
+        '<div class="listen-transcript" id="speakSample" hidden>' + esc(it.sample || '') + '</div>' +
+        '<div class="speak-self" id="speakSelf" hidden>' +
+          '<div class="ln-label">这次说得怎么样？</div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button class="btn btn-soft btn-sm" data-act="speak-rate" data-v="good">流利，基本说完整</button>' +
+            '<button class="btn btn-soft btn-sm" data-act="speak-rate" data-v="ok">能说，但中断较多</button>' +
+            '<button class="btn btn-ghost btn-sm" data-act="speak-rate" data-v="hard">很难开口</button>' +
+          '</div></div>' +
+      '</div>';
+    document.body.appendChild(mask);
+    document.body.style.overflow = 'hidden';
+    trackStart();
+  }
+  function closeSpeakTrain() {
+    if (SPEAK.rec && SPEAK.rec.state === 'recording') { try { SPEAK.rec.stop(); } catch (e) { } }
+    if (SPEAK.timer) { clearInterval(SPEAK.timer); SPEAK.timer = null; }
+    if (SPEAK.url) { URL.revokeObjectURL(SPEAK.url); SPEAK.url = ''; }
+    const m = document.getElementById('speakMask');
+    if (m) m.remove();
+    document.body.style.overflow = '';
+    trackStop();
+    if (currentView === 'train') renderTrain();
+  }
+  async function speakRecord() {
+    const st = document.getElementById('speakStatus');
+    if (SPEAK.rec && SPEAK.rec.state === 'recording') {
+      SPEAK.rec.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      if (st) st.textContent = '当前浏览器不支持录音，请用 Chrome / Edge 打开；也可以直接大声复述并自评。';
+      const self = document.getElementById('speakSelf');
+      if (self) self.hidden = false;
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      SPEAK.chunks = [];
+      SPEAK.rec = rec;
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) SPEAK.chunks.push(e.data); };
+      rec.onstop = function () {
+        stream.getTracks().forEach((t) => t.stop());
+        if (SPEAK.url) URL.revokeObjectURL(SPEAK.url);
+        const blob = new Blob(SPEAK.chunks, { type: 'audio/webm' });
+        SPEAK.url = URL.createObjectURL(blob);
+        if (SPEAK.timer) { clearInterval(SPEAK.timer); SPEAK.timer = null; }
+        const self = document.getElementById('speakSelf');
+        if (self) self.hidden = false;
+        if (st) st.textContent = '录音完成（约 ' + SPEAK.sec + ' 秒）。点「回放我的录音」听一遍再自评。';
+      };
+      SPEAK.sec = 0;
+      rec.start();
+      if (st) st.textContent = '正在录音…再说一次就停止。';
+      SPEAK.timer = setInterval(function () {
+        SPEAK.sec++;
+        if (st) st.textContent = '正在录音 ' + SPEAK.sec + ' 秒…点「停止录音」结束';
+      }, 1000);
+    } catch (e) {
+      if (st) st.textContent = '无法访问麦克风：' + (e && e.message ? e.message : e) + '。请允许麦克风权限后重试。';
+    }
+  }
+  function speakRate(v) {
+    const it = SPEAK.item || {};
+    const ok = v !== 'hard';
+    recordPractice('speaking', it.topic || '口语复述', ok);
+    if (!Array.isArray(S.speakLog)) S.speakLog = [];
+    S.speakLog.unshift({ date: Date.now(), level: it.level, topic: it.topic, prompt: it.prompt, sec: SPEAK.sec, rate: v });
+    S.speakLog = S.speakLog.slice(0, 60);
+    save();
+    toast(ok ? '已记录：口语复述完成' : '已记录：建议放慢速度、先跟读一遍');
+    closeSpeakTrain();
+    if (currentView === 'profile') renderProfile();
   }
 
   /* ================= AI 助手（OpenAI 兼容接口） ================= */
@@ -1618,6 +2046,39 @@
     const msg = data && data.choices && data.choices[0] && data.choices[0].message;
     return (msg && msg.content) || '';
   }
+  /* 学情摘要：让 AI 不只是回答问题，而是能看到能力档案、错题与课程进度 */
+  function learningDigest() {
+    const rep = abilityReport();
+    const parts = [];
+    parts.push('综合等级：' + (S.level || '未定级') + '；课程第 ' + currentDay() + ' 天《' + (dayTitle(currentDay()) || '') + '》');
+    parts.push('六项能力：' + rep.list.map((d) => d.name + ' ' + (d.level || '未测') + (d.score != null ? '（' + d.score + '分）' : '')).join('；'));
+    const weak = weakTopics(5);
+    if (weak.length) parts.push('薄弱知识点：' + weak.map((w) => w.skillName + '·' + w.topic + ' ' + w.pct + '%').join('；'));
+    const pats = recentErrorPatterns();
+    if (pats.length) parts.push('最近反复出错：' + pats.map((p) => p.topic + ' ' + p.count + ' 次').join('；'));
+    const mk = mistakeList();
+    if (mk.length) parts.push('错题本：共 ' + mk.length + ' 道，待强化 ' + mk.filter((m) => !isMastered(m)).length + ' 道');
+    return parts.join('\n');
+  }
+  async function aiTutorRun() {
+    if (!aiConfigured()) { toast('请先在设置里配置 AI 接口'); switchView('settings'); return; }
+    if (AI.busy) return;
+    AI.mode = 'chat';
+    AI.messages = [{ role: 'user', content: '请根据我的学习记录做一次学情诊断：1) 我最该优先补的 2 个点是什么；2) 今天可以直接执行的练习安排（具体到题型和题量）；3) 给我一句能坚持的提醒。用中文回答。' }];
+    switchView('ai');
+    AI.busy = true;
+    renderAI();
+    try {
+      const reply = await aiChat([
+        { role: 'system', content: aiSystemPrompt() + '\n\n学生当前学情：\n' + learningDigest() + '\n请只针对这些真实薄弱点给建议，不要泛泛而谈。' }
+      ].concat(AI.messages));
+      AI.messages.push({ role: 'assistant', content: reply || '（AI 没有返回内容）' });
+    } catch (e) {
+      AI.messages.push({ role: 'assistant', content: '调用失败：' + aiErrText(e) });
+    }
+    AI.busy = false;
+    renderAI();
+  }
   function aiSystemPrompt() {
     if (AI.mode === 'correct') {
       return '你是一位严格的英语写作与语法老师。用户会发来英文句子或段落。请：1) 逐条列出错误，格式为「原句 → 修改 → 中文原因」；2) 给出修改后的完整英文版本；3) 用中文简要说明主要问题；4) 最后给出 1-5 星评分。不要使用 Markdown 表格。';
@@ -1625,7 +2086,7 @@
     return '你是一位耐心的英语口语陪练。请用自然、简短的英文回复，并主动提一个后续问题引导用户继续说。如果用户的英文有语法或用词错误，先用一行中文指出（格式：纠错：...），再继续英文对话。';
   }
   function aiBuildMessages() {
-    const msgs = [{ role: 'system', content: aiSystemPrompt() }];
+    const msgs = [{ role: 'system', content: aiSystemPrompt() + '\n\n学生当前学情（可据此点名具体薄弱点，但不要一次灌输太多）：\n' + learningDigest() }];
     AI.messages.slice(-12).forEach((m) => msgs.push({ role: m.role, content: m.content }));
     return msgs;
   }
@@ -1685,6 +2146,7 @@
           ? (AI.mode === 'chat' ? '用英文和豆包实时对话；点「语音」可以直接说英语。' : '把英文句子或段落发给豆包，它会逐条指出错误并给出修改版。')
           : '还没有配置 AI 接口。请到「设置」选择服务商并填写 API Key。'}</p>
         ${configured ? '' : '<button class="btn btn-soft btn-sm" data-act="go" data-view="settings">去设置</button>'}
+        ${configured ? '<div style="margin:10px 0"><button class="btn btn-soft btn-sm" data-act="ai-tutor">AI 学情诊断（读取我的能力档案与错题）</button><span class="hint" style="margin-left:8px">会把六维等级、薄弱点和错题摘要发给 AI</span></div>' : ''}
         <div class="ai-thread" id="aiThread">
           ${msgs || '<div class="ai-empty">开始说点什么吧，例如：Hi, can we talk about travel?</div>'}
           ${AI.busy ? '<div class="ai-msg bot"><div class="ai-bubble">豆包正在输入…</div></div>' : ''}
@@ -1724,7 +2186,8 @@
       '<div class="modal" role="dialog" aria-modal="true" style="max-width:780px;width:100%">' +
         '<button class="icon-btn modal-close" data-act="write-close" aria-label="关闭">&#10005;</button>' +
         '<div class="card-head"><h3>写作训练</h3><span class="hint">' + esc(it.level || '') + ' · 至少 ' + (it.min || 60) + ' 词</span></div>' +
-        '<div class="g-task" style="margin-bottom:12px"><b>写作任务</b><p>' + esc(it.prompt || '') + '</p></div>' +
+        '<div class="g-task" style="margin-bottom:12px"><b>写作任务</b><p>' + esc(it.prompt || '') + '</p>' +
+          (it.checks && it.checks.length ? '<ul class="g-points" style="margin-top:8px">' + it.checks.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') + '</div>' +
         '<textarea id="writeTrainBox" class="write-box" style="min-height:170px" placeholder="用英文完成这篇写作..."></textarea>' +
         '<div class="write-acts">' +
           '<button class="btn btn-primary" data-act="write-ai">AI 批改</button>' +
@@ -1744,6 +2207,17 @@
     trackStop();
     if (currentView === 'train') renderTrain();
   }
+  function recordWriting(it, text, score) {
+    const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
+    if (!Array.isArray(S.writeLog)) S.writeLog = [];
+    S.writeLog.unshift({ date: Date.now(), level: it.level, topic: it.topic, words: words, score: score });
+    S.writeLog = S.writeLog.slice(0, 60);
+    recordPractice('writing', it.topic || '写作任务', score >= 60);
+    const p = ensureTodayPlan();
+    const t = (p.tasks || []).find((x) => x.type === 'write');
+    if (t) t.done = true;
+    save();
+  }
   function localWriteScore() {
     const it = AI.writeItem || {};
     const box = document.getElementById('writeTrainBox');
@@ -1754,11 +2228,24 @@
     const hit = keys.filter((k) => lower.indexOf(String(k).toLowerCase()) !== -1).length;
     const keyPct = keys.length ? Math.round((hit / keys.length) * 100) : 100;
     const wordPct = Math.min(100, Math.round(words / (it.min || 60) * 100));
-    const score = Math.round(wordPct * 0.5 + keyPct * 0.5);
+    const sentences = text.split(/[.!?]+/).map((x) => x.trim()).filter((x) => x.length > 2);
+    const completePct = Math.min(100, Math.round(sentences.length / 3 * 100));
+    /* 常见语法问题：句子未大写、I 后跟 is、第三人称单数漏 s、句末无标点 */
+    const issues = [];
+    if (text && !/^[A-Z]/.test(text)) issues.push('开头没有大写');
+    if (/\bI\s+is\b/i.test(text)) issues.push('I 后面应接 am');
+    if (/\b(he|she|it)\s+(go|like|have|do)\b/i.test(text)) issues.push('第三人称单数动词要加 s');
+    if (text && !/[.!?]$/.test(text)) issues.push('结尾缺少句号');
+    if (words < (it.min || 60)) issues.push('字数未达标');
+    const grammarPct = Math.max(0, 100 - issues.length * 20);
+    const score = Math.round(wordPct * 0.3 + keyPct * 0.25 + completePct * 0.25 + grammarPct * 0.2);
+    recordWriting(it, text, score);
     const fb = document.getElementById('writeFeedback');
     if (fb) fb.innerHTML = '<div class="wf-card"><b>本地评分：' + score + ' 分</b>' +
-      '<p>字数 ' + words + ' / 目标 ' + (it.min || 60) + ' · 关键词覆盖 ' + keyPct + '%</p>' +
-      '<p class="hint">配置豆包 API 后，可由 AI 逐句批改并给出修改版。</p></div>';
+      '<p>字数完成 ' + wordPct + '%（' + words + ' / ' + (it.min || 60) + '） · 关键词覆盖 ' + keyPct + '% · 句子完整度 ' + completePct + '% · 语法检查 ' + grammarPct + '%</p>' +
+      (issues.length ? '<p class="hint">可以改进：' + esc(issues.join('；')) + '</p>' : '<p class="hint">本地检查未发现明显问题，建议交给 AI 做更细的批改。</p>') +
+      (it.checks && it.checks.length ? '<p class="hint">本题要求：' + esc(it.checks.join('；')) + '</p>' : '') +
+      '<p class="hint">本次写作已计入「写作」能力日常表现。</p></div>';
   }
   async function aiWriteReview() {
     const box = document.getElementById('writeTrainBox');
@@ -1777,7 +2264,11 @@
     ];
     try {
       const out = await aiChat(messages);
-      if (fb) fb.innerHTML = '<div class="wf-card"><b>AI 批改</b><p>' + esc(out).replace(/\n/g, '<br>') + '</p></div>';
+      const mm = String(out || '').match(/(?:总分|总评|Score)[^\d]{0,8}(\d+(?:\.\d+)?)/i);
+      const aiScore = mm ? Math.round(Number(mm[1]) * 10) : 60;
+      recordWriting(it, text, aiScore);
+      if (fb) fb.innerHTML = '<div class="wf-card"><b>AI 批改</b><p>' + esc(out).replace(/\n/g, '<br>') + '</p>' +
+        '<p class="hint">本次写作已计入「写作」能力日常表现。</p></div>';
     } catch (e) {
       if (fb) fb.innerHTML = '<div class="wf-card"><b>批改失败</b><p>' + esc(aiErrText(e)) + '</p></div>';
     }
@@ -1928,7 +2419,8 @@
         ${m.aiTag ? '<span class="mr-tag mk-ai">AI：' + esc(m.aiTag) + '</span>' : ''}
         ${(m.wrongStreak || 0) >= 3 ? '<span class="mr-tag mk-warn">连错 ' + (m.wrongStreak || 0) + ' 次</span>' : ''}
         ${m.topic ? '<span class="mr-tag">' + esc(m.topic) + '</span>' : ''}
-        <span class="mr-box">第 ${(m.box || 0)} 轮 / 5 · 连对 ${(m.streak || 0)}</span></div>
+        <span class="mr-box">第 ${(m.box || 0)} 轮 / 5 · 连对 ${(m.streak || 0)} · 掌握度 ${mistakeMastery(m)}%</span>
+        ${m.verified ? '<span class="mr-tag ok-tag">变式已验证</span>' : (m.needVariant ? '<span class="mr-tag mk-warn">待变式验证</span>' : '')}</div>
         <div class="mr-title">${esc(mistakeTitle(m))}</div>
         <div class="mr-sub">${esc(mistakeSub(m))} · ${esc(mistakeDueText(m))}${m.lastWrong ? ' · 上次误选：' + esc(String(m.lastWrong).slice(0, 40)) : ''}</div>
       </div>
@@ -2138,17 +2630,17 @@
   function prepareMistake(m) {
     const base = { m: m, key: m.key, variant: m.variant || 0 };
     if (m.kind === 'g' || m.kind === 'r' || m.kind === 'l') {
-      if (m.kind === 'g' && (m.variant || 0) === 1) {
+      if (m.kind === 'g' && ((m.variant || 0) === 1 || m.needVariant)) {
         const alt = altQuestion(m);
         if (alt) {
-          return Object.assign(base, { mode: 'choice', head: alt[0], options: alt[1], ans: alt[1][alt[2]], why: alt[3], label: '同知识点变式' });
+          return Object.assign(base, { mode: 'choice', head: alt[0], options: alt[1], ans: alt[1][alt[2]], why: alt[3], label: '同知识点变式', isVariant: true });
         }
       }
       if (m.kind === 'g' && (m.variant || 0) === 2) {
         return Object.assign(base, {
           mode: 'self', head: '用「' + (m.topic || '该知识点') + '」写一个英文句子',
           sub: '先自己写一句，再对照参考句子和解析自评；写不出来也没关系，看完参考再练一遍',
-          ref: mistakeCorrectSentence(m)
+          ref: mistakeCorrectSentence(m), isVariant: true
         });
       }
       const opts = m.opts || [];
@@ -2426,7 +2918,7 @@
     }
     STUDY.mDone[i] = { ok: right, chosen: String(chosen) };
     if (!STUDY.intensiveKey) {
-      mistakeResult(it.key, right);
+      mistakeResult(it.key, right, { variant: !!it.isVariant });
       const m = S.mistakes && S.mistakes[it.key];
       if (m) {
         if (right) m.variant = ((m.variant || 0) + 1) % 3;
@@ -2565,6 +3057,72 @@
   }
 
   /* ================= 学习报告 ================= */
+  /* 完成任务 ≠ 掌握知识：两条指标分开算，避免「点完按钮就以为学会了」 */
+  function taskVsMasteryHtml() {
+    const ps = planStats();
+    const taskPct = ps.total ? Math.round((ps.done / ps.total) * 100) : 0;
+    const mastery = knowledgeMastery();
+    const mk = mistakeList();
+    const mkMastery = mk.length ? Math.round(mk.reduce((s, m) => s + mistakeMastery(m), 0) / mk.length) : 0;
+    const seen = Object.keys(S.words).length;
+    const wordMastery = seen ? Math.round((masteredCount() / seen) * 100) : 0;
+    const row = (label, pct, hint) => '<div class="report-metric"><div class="rm-top"><span>' + label + '</span><b>' + pct + '%</b></div>' +
+      '<div class="bar" style="margin:6px 0 4px"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+      '<div class="hint">' + hint + '</div></div>';
+    return '<div class="card" style="margin-top:18px"><div class="card-head"><h3>完成任务 vs 掌握知识</h3><span class="hint">两项分别统计，不互相替代</span></div>' +
+      '<div class="grid-2"><div>' +
+        '<h4 style="margin-bottom:8px">任务完成率</h4>' +
+        row('今日计划任务', taskPct, '只代表今天的任务点了完成，不代表已经学会') +
+      '</div><div>' +
+        '<h4 style="margin-bottom:8px">知识掌握率</h4>' +
+        row('知识点正确率', mastery, '按历史作答正确率计算') +
+        row('单词掌握', wordMastery, '已掌握 ' + masteredCount() + ' / 已学 ' + seen) +
+        row('错题掌握度', mkMastery, '按间隔轮次、连对与变式验证合成') +
+      '</div></div></div>';
+  }
+  /* 六项能力最近 7 天趋势 */
+  function skillTrendHtml() {
+    const rep = abilityReport();
+    const rows = rep.list.map((d) => {
+      const acc = d.practice;
+      const trend = d.trend;
+      const cls = trend == null ? 'delta-flat' : trend > 0 ? 'delta-up' : trend < 0 ? 'delta-down' : 'delta-flat';
+      const txt = trend == null ? (acc == null ? '未开始' : acc + '%') : (trend > 0 ? '↑' + trend + '%' : trend < 0 ? '↓' + Math.abs(trend) + '%' : '持平');
+      return '<div class="list-row"><div style="display:flex;align-items:center;gap:8px"><b>' + d.name + '</b>' +
+        (d.level ? '<span class="lv-pill lv-' + d.level + '">' + d.level + '</span>' : '<span class="ability-none">未测</span>') +
+        '<span class="hint">练 ' + d.targetLevel + '</span></div>' +
+        '<span class="' + cls + '">' + txt + '</span></div>';
+    }).join('');
+    return '<div class="card" style="margin-top:18px"><div class="card-head"><h3>六项能力趋势</h3><span class="hint">最近 7 天 vs 前 7 天</span></div>' + rows +
+      '<p class="hint" style="margin-top:8px">趋势只看真实作答，不看是否点过完成。连续下降的能力会自动进入专项。</p></div>';
+  }
+  /* 本周总结：学习天数、时长、错题变化、六维变化 */
+  function weekSummaryHtml() {
+    const mon = mondayOf(todayStr());
+    let days = 0; let min = 0; let wrong = 0; let reviews = 0; let reviewOk = 0;
+    for (let i = 0; i < 7; i++) {
+      const ds = addDaysStr(mon, i);
+      const r = S.days && S.days[ds];
+      if (r && (r.sec || 0) > 60) days++;
+      if (r) min += Math.round((r.sec || 0) / 60);
+      const log = S.dailyLog && S.dailyLog[ds];
+      if (log) {
+        wrong += (log.wrong || []).length;
+        (log.reviews || []).forEach((x) => { reviews++; if (x.ok) reviewOk++; });
+      }
+    }
+    const mk = weekMistakes();
+    const mkMastered = mk.filter(isMastered).length;
+    const rvPct = reviews ? Math.round((reviewOk / reviews) * 100) : null;
+    return '<div class="card" style="margin-top:18px"><div class="card-head"><h3>本周总结</h3><span class="hint">' + mon + ' 起</span></div>' +
+      '<div class="grid-4">' +
+        statCard('学习天数', days, '/ 7 天', '有效学习超过 1 分钟') +
+        statCard('有效时长', min, '分钟', '普通 45 / 忙碌 30') +
+        statCard('本周错题', wrong, '道', '已掌握 ' + mkMastered + ' 道') +
+        statCard('错题复习正确率', rvPct != null ? rvPct + '%' : '—', '', reviews ? '复习 ' + reviews + ' 次' : '本周还没有复习记录') +
+      '</div></div>';
+  }
+
   function renderReport() {
     const acc = accStats();
     const seenCount = Object.keys(S.words).length;
@@ -2600,6 +3158,9 @@
         ${statCard('正确率', acc.pct + '%', '', '累计 ' + acc.total + ' 次作答')}
         ${statCard('累计经验', totalXp, 'XP', '每日坚持可获得更多')}
       </div>
+      ${taskVsMasteryHtml()}
+      ${skillTrendHtml()}
+      ${weekSummaryHtml()}
       <div class="grid-2" style="margin-top:18px">
         <div class="card">
           <div class="card-head"><h3>近 14 天学习量</h3><span class="hint">新学 + 复习</span></div>
@@ -2636,9 +3197,10 @@
   }
 
   function renderProfile() {
-    const assessed = SKILLS.filter((s) => skillLevel(s.id));
+    const report = abilityReport();
+    const assessed = report.list.filter((x) => x.assessed);
     const avg = assessed.length
-      ? Math.round(assessed.reduce((a, s) => a + S.profile[s.id].score, 0) / assessed.length)
+      ? Math.round(assessed.reduce((a, s) => a + s.score, 0) / assessed.length)
       : 0;
     const weak = weakTopics(8);
     const cs = monthKey();
@@ -2646,21 +3208,41 @@
     const cur = hist.find((h) => h.month === cs);
     const prev = hist.filter((h) => h.month < cs).sort((a, b) => (a.month < b.month ? -1 : 1)).pop();
 
-    const cards = SKILLS.map((sk) => {
-      const p = S.profile && S.profile[sk.id];
-      const lv = p && p.level ? p.level : null;
-      const wt = p ? skillWeakTopics(p, 3) : [];
+    const cards = report.list.map((d) => {
+      const sk = SKILL_BY_ID[d.id];
+      const lv = d.level;
+      const trend = d.trend == null ? '' : d.trend > 0 ? '<span class="delta-up">↑' + d.trend + '%</span>' : d.trend < 0 ? '<span class="delta-down">↓' + Math.abs(d.trend) + '%</span>' : '<span class="delta-flat">持平</span>';
+      const facts = [];
+      if (d.assessScore != null) facts.push('测评 ' + d.assessScore + ' 分');
+      if (d.practice != null) facts.push('日常 ' + d.practice + '%（' + d.practiceN + ' 题）');
       return `<div class="profile-card">
         <div class="profile-card-head">
           <div class="mode-icon" style="background:#eef1ff;color:#3b5bdb">${sk.short}</div>
           <div class="profile-card-title"><h4>${sk.name}</h4><p>${sk.desc}</p></div>
           ${lv ? '<span class="lv-pill lv-' + lv + '">' + lv + '</span>' : '<span class="ability-none">未测</span>'}
         </div>
-        <div class="profile-score"><b>${lv ? p.score : '—'}</b><span>分</span><div class="bar"><div class="bar-fill" style="width:${lv ? Math.min(100, p.score) : 0}%"></div></div></div>
-        ${wt.length ? '<div class="weak-mini"><b>薄弱</b>' + wt.map((w) => '<span class="weak-chip">' + esc(w.topic) + ' · ' + w.pct + '%</span>').join('') + '</div>' : (lv ? '<p class="hint">暂无薄弱知识点</p>' : '<p class="hint">还没有测评记录</p>')}
-        <button class="btn btn-soft btn-block btn-sm" style="margin-top:12px" data-act="assess" data-skill="${sk.id}">${lv ? '重新测评' : '去测评'}</button>
+        <div class="profile-score"><b>${d.score != null ? d.score : '—'}</b><span>分</span><div class="bar"><div class="bar-fill" style="width:${d.score != null ? Math.min(100, d.score) : 0}%"></div></div></div>
+        <div class="profile-facts">${facts.length ? facts.join(' · ') + ' ' + trend : '完成测评或做几道题后开始记录'}</div>
+        <div class="profile-target">建议难度：<b>${d.targetLevel}</b> · 抽题按 70% 当前档 + 20% 巩固 + 10% 拔高</div>
+        ${d.weak.length ? '<div class="weak-mini"><b>薄弱</b>' + d.weak.map((w) => '<span class="weak-chip">' + esc(w.topic) + ' · ' + w.pct + '%</span>').join('') + '</div>' : (d.score != null ? '<p class="hint">暂无薄弱知识点</p>' : '<p class="hint">还没有测评记录</p>')}
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <button class="btn btn-soft btn-sm" style="flex:1" data-act="assess" data-skill="${sk.id}">${d.assessed ? '重新测评' : '去测评'}</button>
+          <button class="btn btn-ghost btn-sm" style="flex:1" data-act="skill-drill" data-skill="${sk.id}">自适应练习</button>
+        </div>
       </div>`;
     }).join('');
+
+    const prescription = report.list.filter((x) => x.score != null).sort((a, b) => a.score - b.score).slice(0, 3);
+    const rxHtml = prescription.length
+      ? prescription.map((d, i) => `<div class="list-row">
+          <div><div style="display:flex;align-items:center;gap:8px"><span class="rank">${i + 1}</span><b>${esc(d.name)}</b>
+          ${d.level ? '<span class="lv-pill lv-' + d.level + '">' + d.level + '</span>' : ''}</div>
+          <div class="muted">${d.weak.length ? '最弱：' + d.weak.map((w) => esc(w.topic) + ' ' + w.pct + '%').join('、') : '当前无明显薄弱点，建议提高一档难度'}</div></div>
+          ${d.weak.length
+            ? '<button class="btn btn-soft btn-sm" data-act="suggest-focus" data-topic="' + esc(d.weak[0].topic) + '" data-skill="' + d.id + '">开始专项</button>'
+            : '<button class="btn btn-soft btn-sm" data-act="skill-drill" data-skill="' + d.id + '">拔高练习</button>'}
+        </div>`).join('')
+      : '<div class="empty" style="padding:24px"><p>先完成六维测评，系统会按最弱项给出每日处方。</p></div>';
 
     const weakHtml = weak.length
       ? weak.map((w, i) => `<div class="list-row">
@@ -2697,9 +3279,9 @@
       <div class="card profile-hero">
         <div>
           <span class="test-badge">ABILITY PROFILE</span>
-          <h3>综合 ${S.level || '未定级'} · 平均 ${avg} 分</h3>
-          <p class="muted">六项能力各自独立记录等级与知识点正确率。综合等级只是参考，真正决定训练内容的是每项能力的薄弱点。</p>
-          <div class="profile-hero-tags">${assessed.length ? assessed.map((s) => '<span class="weak-chip">' + s.name + ' ' + S.profile[s.id].level + '</span>').join('') : '<span class="weak-chip">还没有完成任何测评</span>'}</div>
+          <h3>综合 ${S.level || '未定级'} · 六维平均 ${avg} 分</h3>
+          <p class="muted">六项能力各自独立评分：测评分数（低频）与日常练习正确率（高频）分开记录再合成，所以系统能指出你具体弱在哪，而不只是一个总分。</p>
+          <div class="profile-hero-tags">${assessed.length ? assessed.map((d) => '<span class="weak-chip">' + SKILL_BY_ID[d.id].name + ' ' + d.level + '</span>').join('') : '<span class="weak-chip">还没有完成任何测评</span>'}</div>
         </div>
         <div class="profile-hero-actions">
           <button class="btn btn-primary" data-act="go" data-view="test">去测评</button>
@@ -2709,24 +3291,56 @@
       <div class="grid-3" style="margin-top:18px">${cards}</div>
       <div class="grid-2" style="margin-top:18px">
         <div class="card">
+          <div class="card-head"><h3>今日能力处方</h3><span class="hint">按最弱项排序</span></div>
+          ${rxHtml}
+        </div>
+        <div class="card">
           <div class="card-head"><h3>薄弱知识点 TOP</h3><span class="hint">按正确率排序</span></div>
           ${weakHtml}
         </div>
-        <div class="card">
-          <div class="card-head"><h3>本月 vs 上月</h3><span class="hint">${prev ? prev.month + ' → ' + cs : cs}</span></div>
-          ${monthHtml}
-        </div>
+      </div>
+      <div class="card" style="margin-top:18px">
+        <div class="card-head"><h3>本月 vs 上月</h3><span class="hint">${prev ? prev.month + ' → ' + cs : cs}</span></div>
+        ${monthHtml}
       </div>`;
   }
 
   /* ================= 本地账号（只读门禁） ================= */
   const AUTH_KEY = 'lexipath.auth.v1';
   const SESSION_KEY = 'lexipath.auth.session';
-  const AUTH = { account: null };
+  const AUTH = { account: null, accounts: [] };
   /* 未登录时仍可切换页面查看，但不能执行任何功能按钮 */
   const AUTH_FREE_ACTS = { nav: 1, go: 1, 'auth-open': 1, 'auth-close': 1, 'auth-submit': 1 };
+  /* 本地多账号：第一个注册的账号是本机管理员，后续添加的成员默认非管理员。
+     只有管理员能看到并使用「发布中心」（代码备份 + 打 tag）。 */
   function loadAuth() {
-    try { AUTH.account = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); } catch (e) { AUTH.account = null; }
+    AUTH.accounts = [];
+    AUTH.account = null;
+    let raw = null;
+    try { raw = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); } catch (e) { raw = null; }
+    if (!raw) return;
+    if (Array.isArray(raw.accounts)) {
+      AUTH.accounts = raw.accounts;
+    } else if (raw.identifier) {
+      /* 旧版单账号迁移：本机原账号视为管理员 */
+      raw.role = raw.role || 'admin';
+      AUTH.accounts = [raw];
+      saveAuth();
+    }
+    let sid = '';
+    try { const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); sid = s && s.id; } catch (e) { sid = ''; }
+    /* 兜底：本机至少要有一个管理员；旧数据缺角色时把最早创建的账号设为管理员 */
+    if (AUTH.accounts.length && !AUTH.accounts.some((a) => a.role === 'admin')) {
+      AUTH.accounts.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))[0].role = 'admin';
+      saveAuth();
+    }
+    AUTH.account = AUTH.accounts.find((a) => a.id === sid) || AUTH.accounts[0] || null;
+  }
+  function saveAuth() {
+    localStorage.setItem(AUTH_KEY, JSON.stringify({ ver: 2, accounts: AUTH.accounts }));
+  }
+  function isAdmin() {
+    return !!(isAuthed() && AUTH.account && AUTH.account.role === 'admin');
   }
   function isAuthed() {
     try {
@@ -2755,14 +3369,15 @@
       el.className = 'auth-mask';
       document.body.appendChild(el);
     }
-    const reg = !AUTH.account;
+    const reg = !AUTH.accounts.length;
+    const only = !reg && AUTH.accounts.length === 1 ? AUTH.accounts[0].identifier : '';
     el.innerHTML = '<div class="auth-card">' +
-      '<div class="auth-head"><h3>' + (reg ? '创建本地账号' : '登录') + '</h3><button class="auth-x" data-act="auth-close">×</button></div>' +
+      '<div class="auth-head"><h3>' + (reg ? '创建本机管理员账号' : '登录') + '</h3><button class="auth-x" data-act="auth-close">×</button></div>' +
       '<p class="auth-note">' + (reg
-        ? '账号只保存在本机浏览器。手机号、邮箱或用户名都可以作为账号名，但不会发送验证码。密码加密保存，忘记后无法找回。'
-        : '本机账号：' + esc(AUTH.account.identifier) + '。登录状态会保持，直到你主动退出。') + '</p>' +
+        ? '账号只保存在本机浏览器。第一个创建的账号是本机管理员，拥有代码上传与发布权限；成员的账号只能学习，不能发布。密码加密保存，忘记后无法找回。'
+        : '本机已有 ' + AUTH.accounts.length + ' 个账号。输入账号名与密码登录；忘记密码只能清空本机数据重新注册。') + '</p>' +
       (msg ? '<p class="auth-err" style="color:#1971c2">' + esc(msg) + '</p>' : '') +
-      '<label class="auth-field">手机号 / 邮箱 / 用户名<input id="authId" autocomplete="username" value="' + (reg ? '' : esc(AUTH.account.identifier)) + '" placeholder="例如 138xxxxxxxx、you@mail.com 或 yourname" /></label>' +
+      '<label class="auth-field">手机号 / 邮箱 / 用户名<input id="authId" autocomplete="username" value="' + esc(only) + '" placeholder="例如 138xxxxxxxx、you@mail.com 或 yourname" /></label>' +
       '<label class="auth-field">密码<input id="authPw" type="password" autocomplete="' + (reg ? 'new-password' : 'current-password') + '" placeholder="至少 6 位" /></label>' +
       (reg ? '<label class="auth-field">确认密码<input id="authPw2" type="password" autocomplete="new-password" placeholder="再输入一次" /></label>' : '') +
       '<p class="auth-err" id="authErr"></p>' +
@@ -2797,7 +3412,7 @@
     const pw = pwEl ? pwEl.value : '';
     const pw2 = pw2El ? pw2El.value : '';
     try {
-      if (!AUTH.account) {
+      if (!AUTH.accounts.length) {
         const okPhone = /^1[3-9]\d{9}$/.test(id);
         const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id);
         const okName = /^[\w\u4e00-\u9fa5.\-]{2,20}$/.test(id);
@@ -2806,19 +3421,23 @@
         if (pw !== pw2) throw new Error('两次输入的密码不一致');
         const salt = authSalt();
         const hash = await authHash(pw, salt);
-        AUTH.account = { id: 'a' + Date.now(), identifier: id, salt: salt, hash: hash, createdAt: Date.now() };
-        localStorage.setItem(AUTH_KEY, JSON.stringify(AUTH.account));
-        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: AUTH.account.id, at: Date.now() }));
+        const acc = { id: 'a' + Date.now(), identifier: id, salt: salt, hash: hash, role: 'admin', createdAt: Date.now() };
+        AUTH.accounts.push(acc);
+        AUTH.account = acc;
+        saveAuth();
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: acc.id, at: Date.now() }));
       } else {
-        if (id !== AUTH.account.identifier) throw new Error('账号或密码不正确');
-        const hash = await authHash(pw, AUTH.account.salt);
-        if (hash !== AUTH.account.hash) throw new Error('账号或密码不正确');
-        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: AUTH.account.id, at: Date.now() }));
+        const acc = AUTH.accounts.find((a) => a.identifier === id);
+        if (!acc) throw new Error('账号或密码不正确');
+        const hash = await authHash(pw, acc.salt);
+        if (hash !== acc.hash) throw new Error('账号或密码不正确');
+        AUTH.account = acc;
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: acc.id, at: Date.now() }));
       }
       closeAuth();
       updateAuthUI();
       switchView(currentView);
-      toast('已登录');
+      toast(AUTH.account && AUTH.account.role === 'admin' ? '已登录（管理员）' : '已登录');
       if (!localStorage.getItem(SYNC_INIT_KEY) && !hasLocalProgress() && !syncOn()) setTimeout(showRestorePrompt, 600);
     } catch (e) {
       if (err) err.textContent = e.message;
@@ -2830,6 +3449,46 @@
     location.reload();
   }
 
+  /* ---------- 管理员：成员管理 ---------- */
+  async function memberAdd() {
+    if (!isAdmin()) { toast('只有管理员可以添加成员'); return; }
+    const idEl = document.getElementById('memId');
+    const pwEl = document.getElementById('memPw');
+    const err = document.getElementById('memErr');
+    const id = idEl ? idEl.value.trim() : '';
+    const pw = pwEl ? pwEl.value : '';
+    try {
+      const okPhone = /^1[3-9]\d{9}$/.test(id);
+      const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id);
+      const okName = /^[\w\u4e00-\u9fa5.\-]{2,20}$/.test(id);
+      if (!okPhone && !okEmail && !okName) throw new Error('请输入手机号、邮箱或 2–20 位用户名');
+      if (pw.length < 6) throw new Error('密码至少 6 位');
+      if (AUTH.accounts.some((a) => a.identifier === id)) throw new Error('这个账号名已存在');
+      const salt = authSalt();
+      const hash = await authHash(pw, salt);
+      AUTH.accounts.push({ id: 'm' + Date.now(), identifier: id, salt: salt, hash: hash, role: 'member', createdAt: Date.now() });
+      saveAuth();
+      renderSettings();
+      toast('成员账号已添加（非管理员，不能上传代码）');
+    } catch (e) {
+      if (err) err.textContent = e.message;
+    }
+  }
+  function memberRole(id, role) {
+    if (!isAdmin()) { toast('只有管理员可以修改角色'); return; }
+    const a = AUTH.accounts.find((x) => x.id === id);
+    if (!a) return;
+    if (a.role === 'admin' && role !== 'admin') {
+      const admins = AUTH.accounts.filter((x) => x.role === 'admin');
+      if (admins.length <= 1) { toast('至少要保留一个管理员账号'); return; }
+    }
+    a.role = role;
+    saveAuth();
+    renderSettings();
+    toast('角色已更新为' + (role === 'admin' ? '管理员' : '普通成员'));
+  }
+  /* 发布：备份代码并按当前版本号打 tag（版本号取自 APP_VERSION） */
+
   /* ================= 设置 ================= */
   /* 配置区默认只读，点「配置」才展开输入框，保存后才生效，避免误改 */
   const CFG_EDIT = { ai: false, sync: false, repo: false };
@@ -2838,11 +3497,27 @@
     const rates = [{ v: 0.7, t: '慢' }, { v: 0.9, t: '标准' }, { v: 1.1, t: '快' }];
     document.getElementById('view-settings').innerHTML = `
       <div class="card" style="max-width:760px">
-        <div class="card-head"><h3>账号</h3><span class="hint">${isAuthed() ? '已登录' : '只读模式'}</span></div>
+        <div class="card-head"><h3>账号与身份</h3>
+          ${isAuthed() ? '<span class="role-badge ' + (isAdmin() ? 'admin' : 'member') + '">' + (isAdmin() ? '管理员' : '普通成员') + '</span>' : '<span class="role-badge guest">未登录</span>'}
+        </div>
         ${isAuthed()
-          ? '<p class="hint" style="margin-bottom:10px">当前账号：' + esc(AUTH.account.identifier) + '。登录状态会保持，直到你主动退出。</p><button class="btn btn-ghost btn-sm" data-act="auth-logout">退出登录</button>'
+          ? '<p class="hint" style="margin-bottom:10px">当前账号：<b>' + esc(AUTH.account.identifier) + '</b> · 身份：<b>' + (isAdmin() ? '管理员（可上传代码、打 tag、管理成员）' : '普通成员（只能学习，不能上传代码）') + '</b>。登录状态会保持，直到你主动退出。</p><button class="btn btn-ghost btn-sm" data-act="auth-logout">退出登录</button>'
           : '<p class="hint" style="margin-bottom:10px">未登录，所有功能只读。登录后可正常使用，账号只保存在本机。</p><button class="btn btn-primary btn-sm" data-act="auth-open">登录 / 注册</button>'}
       </div>
+      ${isAdmin() ? `<div class="card" style="max-width:760px;margin-top:18px">
+        <div class="card-head"><h3>成员账号</h3><span class="hint">本机共 ${AUTH.accounts.length} 个</span></div>
+        <p class="hint" style="margin-bottom:10px">管理员可以添加成员并设置角色。成员只能学习，不能上传代码或发布。</p>
+        ${AUTH.accounts.map((a) => '<div class="list-row"><div><b>' + esc(a.identifier) + '</b>' +
+          '<div class="muted">' + (a.role === 'admin' ? '管理员' : '普通成员') + (a.id === (AUTH.account && AUTH.account.id) ? ' · 当前登录' : '') + '</div></div>' +
+          '<div style="display:flex;gap:6px"><button class="btn btn-ghost btn-sm" data-act="member-role" data-id="' + a.id + '" data-role="' + (a.role === 'admin' ? 'member' : 'admin') + '">' +
+          (a.role === 'admin' ? '设为成员' : '设为管理员') + '</button></div></div>').join('')}
+        <div class="ai-config" style="margin-top:10px">
+          <label>新成员账号<input id="memId" placeholder="手机号 / 邮箱 / 用户名" /></label>
+          <label>初始密码<input id="memPw" type="password" placeholder="至少 6 位" /></label>
+        </div>
+        <p class="auth-err" id="memErr"></p>
+        <button class="btn btn-soft btn-sm" data-act="member-add">添加成员</button>
+      </div>` : ''}
       <div class="card" style="max-width:760px;margin-top:18px">
         <div class="card-head"><h3>学习设置</h3></div>
         <div class="settings-row">
@@ -2923,10 +3598,12 @@
             ? '仓库：' + esc(S.repo.path) + ' · 分支 ' + esc(S.repo.branch || 'main') + (S.repo.token ? ' · Token 已保存' : ' · Token 未保存，需重新配置')
             : '未配置。把网页源文件提交到你的仓库，用于版本备份；不会自动更新线上站点。'}</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-soft btn-sm" data-act="cfg-edit" data-cfg="repo">${(S.repo && S.repo.path) ? '修改配置' : '配置仓库'}</button>
-            ${(S.repo && S.repo.path) ? '<button class="btn btn-primary btn-sm" data-act="repo-backup">立即备份</button>' : ''}
+            ${isAdmin() ? '<button class="btn btn-soft btn-sm" data-act="cfg-edit" data-cfg="repo">' + ((S.repo && S.repo.path) ? '修改配置' : '配置仓库') + '</button>' : '<span class="hint">仓库配置与发布仅管理员可用</span>'}
+            ${(S.repo && S.repo.path) ? (isAdmin()
+              ? '<button class="btn btn-primary btn-sm" data-act="publish-run">发布并打 tag v' + APP_VERSION + '</button><button class="btn btn-ghost btn-sm" data-act="repo-backup">仅备份</button>'
+              : '<span class="hint">仅管理员可发布</span>') : ''}
           </div>
-          ${(S.repo && S.repo.lastBackupAt) ? '<p class="hint" style="margin-top:8px">上次备份：' + fmtCN(new Date(S.repo.lastBackupAt)) + '</p>' : ''}
+          ${(S.repo && S.repo.lastPublish) ? '<p class="hint" style="margin-top:8px">上次发布：v' + esc(S.repo.lastPublish.version) + ' · ' + fmtCN(new Date(S.repo.lastPublish.at)) + '</p>' : ((S.repo && S.repo.lastBackupAt) ? '<p class="hint" style="margin-top:8px">上次备份：' + fmtCN(new Date(S.repo.lastBackupAt)) + '</p>' : '')}
         `}
         <p class="hint" id="repoStatus" style="margin-top:8px"></p>
       </div>
@@ -2959,23 +3636,18 @@
         <p class="hint" id="aiEditStatus" style="margin-top:8px"></p>
       </div>
       <div class="card" style="max-width:760px;margin-top:18px">
-        <div class="card-head"><h3>版本记录与回退</h3><span class="hint">当前 v${APP_VERSION}</span></div>
-        <p class="hint" style="margin-bottom:10px">学习数据保存在本机，切换版本不会丢数据；但旧版本可能读不懂新版本字段，回退前建议先在下方「导出」备份一次。</p>
-        ${(() => {
-          const older = APP_VERSIONS.filter((v) => v.version !== APP_VERSION && v.path);
-          return older.length
-            ? '<div class="settings-row"><div><h4>回退到指定版本</h4><p>选择版本号后点回退，页面会重新加载为该版本</p></div>' +
-              '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><select id="verSelect" class="ver-select">' +
-              older.map((v) => '<option value="' + esc(v.path) + '">v' + esc(v.version) + '</option>').join('') +
-              '</select><button class="btn btn-soft btn-sm" data-act="ver-rollback">回退</button></div></div>'
-            : '<p class="hint" style="margin-bottom:10px">暂无更早版本；发布下一版后这里会出现版本下拉框。</p>';
-        })()}
-        ${APP_VERSIONS.slice().reverse().map((v) => '<div class="list-row"><div><b>v' + esc(v.version) + '</b>' +
-          '<div class="muted">' + esc(v.date || '') + ' · ' + esc(v.notes || '') + '</div></div>' +
-          (v.version === APP_VERSION
-            ? '<span class="mr-tag mk-ai">当前版本</span>'
-            : '<button class="btn btn-soft btn-sm" data-act="ver-switch" data-path="' + esc(v.path || '') + '">切换到此版本</button>') +
-          '</div>').join('')}
+        <div class="card-head"><h3>版本切换</h3><span class="hint">当前 v${APP_VERSION}</span></div>
+        <div class="settings-row">
+          <div><h4>选择版本</h4><p>切换后页面重新加载，学习数据不会丢失</p></div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="verSelect" class="ver-select">
+              <option value="">v${APP_VERSION}（当前）</option>
+              ${APP_VERSIONS.map((v) => '<option value="' + esc(v.path) + '">v' + esc(v.version) + '</option>').join('')}
+            </select>
+            <button class="btn btn-soft btn-sm" data-act="ver-switch">切换</button>
+          </div>
+        </div>
+        <p class="hint">变更内容请查看代码仓 README 与提交记录。</p>
       </div>
       <div class="card" style="max-width:760px;margin-top:18px">
         <div class="card-head"><h3>关于</h3></div>
@@ -3800,6 +4472,7 @@
     clockStop();
     const w = SESS.cur.w;
     applyResult(w, r);
+    recordPractice('vocab', w.topic, r !== 'again');
     const fb = document.getElementById('fb');
     if (fb) {
       fb.className = 'fb show ok';
@@ -3827,6 +4500,7 @@
       else if (i === idx) b.classList.add('wrong');
     });
     applyResult(q.w, ok ? 'good' : 'again');
+    recordPractice('vocab', q.w.topic, ok);
     if (!ok && q.type !== 'flash') recordWordMistake(q.w, q.type);
     const fb = document.getElementById('fb');
     if (fb) {
@@ -3851,6 +4525,7 @@
     input.disabled = true;
     input.classList.add(ok ? 'good' : 'bad');
     applyResult(w, ok ? 'good' : 'again');
+    recordPractice('vocab', w.topic, ok);
     if (!ok) recordWordMistake(w, 'spell');
     const fb = document.getElementById('fb');
     if (fb) {
@@ -4258,6 +4933,7 @@
       .replace(/\/+$/, '');
   }
   function saveRepoConfig() {
+    if (!isAdmin()) { toast('只有管理员可以配置代码仓库'); return; }
     const pathEl = document.getElementById('repoPath');
     const brEl = document.getElementById('repoBranch');
     const tokEl = document.getElementById('repoToken');
@@ -4273,6 +4949,7 @@
     toast('仓库配置已保存');
   }
   async function repoCheck() {
+    if (!isAdmin()) { toast('只有管理员可以检查代码仓库'); return; }
     const pathEl = document.getElementById('repoPath');
     const brEl = document.getElementById('repoBranch');
     const tokEl = document.getElementById('repoToken');
@@ -4290,14 +4967,15 @@
       if (st) st.textContent = '检查失败：' + e.message;
     }
   }
-  async function backupCodeToRepo() {
+  async function backupCodeToRepo(statusEl, quiet) {
+    if (!isAdmin()) { toast('只有管理员账号可以上传代码'); return false; }
     const cfg = S.repo || {};
-    const st = document.getElementById('repoStatus');
+    const st = statusEl || document.getElementById('repoStatus');
     if (!cfg.path || !cfg.token) {
       toast('请先配置仓库和 Token');
       CFG_EDIT.repo = true;
       renderSettings();
-      return;
+      return false;
     }
     const repo = cfg.path;
     const branch = cfg.branch || 'main';
@@ -4316,10 +4994,69 @@
       S.repo.lastBackupAt = Date.now();
       save(true);
       if (st) st.textContent = '备份完成：' + repo + ' · ' + branch + ' · ' + fmtCN(new Date());
-      toast('代码已备份到 GitHub 仓库');
+      if (!quiet) toast('代码已备份到 GitHub 仓库');
+      return true;
     } catch (e) {
       if (st) st.textContent = '备份失败：' + e.message;
       toast('备份失败：' + e.message);
+      return false;
+    }
+  }
+  /* 创建与版本号同步的 git tag（轻量标签，指向当前分支最新提交） */
+  async function repoCreateTag(repo, branch, token, tag, notes) {
+    const headers = { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' };
+    const refRes = await fetch('https://api.github.com/repos/' + repo + '/git/ref/heads/' + encodeURIComponent(branch), { headers: headers });
+    if (!refRes.ok) throw new Error('读取分支 ' + branch + ' 失败（HTTP ' + refRes.status + '）');
+    const ref = await refRes.json();
+    const sha = ref && ref.object && ref.object.sha;
+    if (!sha) throw new Error('没有拿到分支最新提交');
+    const body = { ref: 'refs/tags/' + tag, sha: sha };
+    const r = await fetch('https://api.github.com/repos/' + repo + '/git/refs', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) {
+      let msg = '';
+      try { const j = await r.json(); msg = j.message || ''; } catch (e) { /* ignore */ }
+      if (r.status === 422) throw new Error('标签 ' + tag + ' 已存在，请换一个版本号');
+      throw new Error('创建标签失败（HTTP ' + r.status + (msg ? '：' + msg : '') + '）');
+    }
+    /* 附带一段 tag 说明，方便在 GitHub 上查看这一版改了什么 */
+    try {
+      await fetch('https://api.github.com/repos/' + repo + '/releases', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: JSON.stringify({ tag_name: tag, name: tag, body: notes || ('LexiPath ' + tag), draft: false, prerelease: false })
+      });
+    } catch (e) { /* Release 失败不影响 tag 本身 */ }
+  }
+  async function publishRun() {
+    if (!isAdmin()) { toast('只有管理员账号可以上传代码'); return; }
+    const st = document.getElementById('repoStatus');
+    const ver = APP_VERSION;
+    const cfg = S.repo || {};
+    if (!cfg.path || !cfg.token) {
+      toast('请先在上方配置仓库与 Token');
+      CFG_EDIT.repo = true;
+      renderSettings();
+      return;
+    }
+    if (!window.confirm('将把当前源码上传到 ' + cfg.path + ' 并创建 tag v' + ver + '。继续？')) return;
+    try {
+      const ok = await backupCodeToRepo(st, true);
+      if (!ok) return;
+      if (st) st.textContent = '代码已上传，正在创建标签 v' + ver + '…';
+      await repoCreateTag(cfg.path, cfg.branch || 'main', cfg.token, 'v' + ver, '');
+      S.repo = S.repo || {};
+      S.repo.lastPublish = { version: ver, at: Date.now() };
+      save(true);
+      if (st) st.textContent = '完成：已上传代码并创建 tag v' + ver + '。';
+      toast('已上传代码并打 tag v' + ver);
+      renderSettings();
+    } catch (e) {
+      if (st) st.textContent = '发布失败：' + e.message;
+      toast('发布失败：' + e.message);
     }
   }
 
@@ -4581,18 +5318,18 @@
       head = `<div class="course-hero"><div>
         <div class="eyebrow">DAY ${cur} · 第 ${week} 周</div>
         <h3>${esc(meta.t || '')}</h3>
-        <p>${esc(meta.goal || '')} · 今天约 30 分钟（主线 12 + 词汇 5 + 听力 5 + 巩固 8），可拆成几段完成</p>
+        <p>${esc(meta.goal || '')} · 今天约 45 分钟（主线 18 + 词汇 8 + 听力 8 + 巩固 11 + 写作输出），可拆成几段完成</p>
         <div class="hero-actions">
           <button class="btn btn-primary btn-lg" data-act="next-block">继续今日学习</button>
-          <button class="btn btn-ghost-light" data-act="busy-mode">今天很忙（15 分钟版）</button>
+          <button class="btn btn-ghost-light" data-act="busy-mode">今天很忙（30 分钟版）</button>
         </div>
       </div><div class="ring-wrap">${courseRing(pct)}</div></div>`;
 
       const blocks = [
-        { id: 'g', name: '主线课程', min: '12 分钟', desc: '当天知识点讲解 + 核心练习' },
-        { id: 'v', name: '词汇', min: '5 分钟', desc: '4–6 个新词 + 旧词复习' },
-        { id: 'l', name: '听力', min: '5 分钟', desc: '1–2 段短音频 + 理解题' },
-        { id: 'p', name: '巩固练习', min: '8 分钟', desc: '改错 / 造句 / 翻译 / 短文' }
+        { id: 'g', name: '主线课程', min: '18 分钟', desc: '当天知识点讲解 + 核心练习' },
+        { id: 'v', name: '词汇', min: '8 分钟', desc: '新词 + 旧词复习' },
+        { id: 'l', name: '听力', min: '8 分钟', desc: '短音频精听 + 理解题' },
+        { id: 'p', name: '巩固练习', min: '11 分钟', desc: '改错 / 造句 / 翻译 / 短文' }
       ];
       blocksHtml = '<div class="grid-4" style="margin-top:18px">' + blocks.map((x) =>
         `<div class="block-card ${b[x.id] ? 'done' : ''}">
@@ -4628,7 +5365,7 @@
     const monthGoalHtml = '<div class="card" style="margin-bottom:18px">' +
       '<div class="card-head"><h3>本月目标 · 英语基础重建</h3><span class="hint">第 1 个月 · 新课 ' + lessonDone + ' / ' + lessonTotal.length + ' 节</span></div>' +
       '<div class="list-row"><div><b>完成当月课程</b><div class="muted">20 节新课 + 4 次周测 + 1 次月度综合测试</div></div><b>' + lessonDone + ' 节已完成</b></div>' +
-      '<div class="list-row"><div><b>每天约 30 分钟</b><div class="muted">可拆成早中晚，时长如实记录，不用来凑进度</div></div><b>' + monthMinutes() + ' 分钟</b></div>' +
+      '<div class="list-row"><div><b>每天约 45 分钟</b><div class="muted">可拆成早中晚，时长如实记录，不用来凑进度</div></div><b>' + monthMinutes() + ' 分钟</b></div>' +
       '<p class="hint" style="margin-top:10px">周一至周五新课；周六复习测验；周日休息；每月最后一个周六做月度综合测试，替代当周普通周测。当月没上完的课顺延，不压缩。</p></div>';
 
     document.getElementById('view-course').innerHTML = head + blocksHtml + monthGoalHtml + `
@@ -4639,13 +5376,13 @@
         </div>
         <div class="card">
           <div class="card-head"><h3>学习方法</h3><span class="hint">可持续的学习节奏</span></div>
-          <div class="list-row"><div><b>每天约 30 分钟，可拆开完成</b><div class="muted">主线 12 + 词汇 5 + 听力 5 + 巩固 8；达标硬门槛是有效学习 ≥ 30 分钟，早上 10 分钟、中午 5 分钟、晚上 15 分钟也算完成</div></div></div>
-          <div class="list-row"><div><b>主线课程 12 分钟怎么算</b><div class="muted">讲解 4 分钟 + 核心练习 6–8 题；写作阶段可选，忙时可跳过，不影响当天达标</div></div></div>
+          <div class="list-row"><div><b>每天约 45 分钟，可拆开完成</b><div class="muted">主线 18 + 词汇 8 + 听力 8 + 巩固 11 + 写作输出；忙碌模式压缩到 30 分钟，但新课、词汇、听力、写作与到期复习都保留</div></div></div>
+          <div class="list-row"><div><b>主线课程 18 分钟怎么算</b><div class="muted">讲解 4 分钟 + 核心练习 8–10 题；写作输出单独成项，必须真正写句子</div></div></div>
           <div class="list-row"><div><b>进度怎么算</b><div class="muted">完成一个模块（讲解练习、写作、词汇、听力）才算，不按分钟虚增</div></div></div>
           <div class="list-row"><div><b>按雅思节奏限时</b><div class="muted">选择题约 60 秒/题，翻译约 90 秒/题，时间到自动收卷</div></div></div>
           <div class="list-row"><div><b>每周 5 天新课</b><div class="muted">第 6 天周测验与复习（≥80% 通过，95% 优秀），第 7 天完全休息</div></div></div>
           <div class="list-row"><div><b>错题自动强化</b><div class="muted">答错的题进入错题本，按 1 / 2 / 4 / 7 / 15 天再出现</div></div></div>
-          <div class="list-row"><div><b>最低任务</b><div class="muted">很忙时：主线 6 分钟 + 词汇 3 分钟 + 听力 3 分钟 + 巩固 3 分钟（15 分钟忙碌模式）</div></div></div>
+          <div class="list-row"><div><b>最忙也不断档</b><div class="muted">忙碌模式 30 分钟：主线 9 + 词汇 5 + 听力 5 + 巩固 6 + 写作 5；任务按天重建，不累积欠账</div></div></div>
           <div class="list-row"><div><b>休息也是计划</b><div class="muted">休息日不补课、不欠账，睡好比多刷题更有效</div></div></div>
         </div>
       </div>`;
@@ -4681,6 +5418,9 @@
     STUDY.day = day;
     STUDY.block = block;
     STUDY.meta = meta;
+    /* 断点续学：记住上次进入的课程模块，回到首页可一键继续 */
+    S.resume = { date: todayStr(), day: day, block: block, at: Date.now() };
+    save(true);
     document.getElementById('studyMask').hidden = false;
     document.body.style.overflow = 'hidden';
 
@@ -4916,6 +5656,7 @@
       const sel = document.querySelector('input[name="' + prefix + 'q' + i + '"]:checked');
       const val = sel ? Number(sel.value) : -1;
       const right = val === it[2];
+      if (meta && meta.skill) recordPractice(meta.skill, meta.topic, right);
       if (right) ok++;
       else recordGrammarMistake(it, meta);
       const box = document.getElementById(prefix + 'box' + i);
@@ -4998,8 +5739,8 @@
     trackStart();
     const help = topicHelp(f.topic);
     const topicPool = grammarIndex().filter((x) => x.topic === f.topic);
-    const candidates = topicPool.map((x) => x.q);
-    let drills = pickFresh(candidates, 5);
+    const targetDiff = skillTargetDiff(f.skill || 'grammar');
+    let drills = pickAdaptive(topicPool, targetDiff, 5, (x) => x.diff).map((x) => x.q);
     /* 词汇 / 阅读 / 听力 / 写作类错因在语法题库里没有同知识点题：直接用真实错题做专项 */
     if (topicPool.length < 3) {
       const rel = mistakeList().filter((m) => m.topic === f.topic).map(prepareMistake).filter(Boolean).slice(0, 5);
@@ -5023,7 +5764,8 @@
       }
     }
     if (drills.length < 5) {
-      const extra = grammarIndex().filter((x) => x.level === f.level).map((x) => x.q);
+      const targetLv = skillTargetLevel(f.skill || 'grammar');
+      const extra = grammarIndex().filter((x) => x.level === targetLv).map((x) => x.q);
       const used = {};
       drills.forEach((q) => { used[qKey(q[0])] = 1; });
       pickFresh(extra, 10).forEach((q) => { if (drills.length < 5 && !used[qKey(q[0])]) { used[qKey(q[0])] = 1; drills.push(q); } });
@@ -5308,14 +6050,20 @@
     const bank = (window.SKILL_BANK && window.SKILL_BANK.listening) || [];
     if (!bank.length) return [];
     const valid = bank.filter((x) => x && x.audio && x.opts && x.opts.length && LEVELS.indexOf(x.level) >= 0);
-    const uli = userLi();
-    /* 从用户当前等级开始向下取题，优先练符合自己水平的难度，不足再补低一级 */
+    /* 听力按「听力」这项能力的自适应档位取题，而不是整体等级 */
+    const uli = LEVELS.indexOf(skillTargetLevel('listening'));
+    /* 从当前档位开始向下取题，优先练符合自己水平的难度，不足再补低一级 */
     const pick = [];
     for (let li = uli; li >= 0 && pick.length < n; li--) {
-      const group = shuffle(valid.filter((x) => LEVELS.indexOf(x.level) === li));
+      const group = pickFresh(valid.filter((x) => LEVELS.indexOf(x.level) === li), n);
       for (let i = 0; i < group.length && pick.length < n; i++) pick.push(group[i]);
     }
+    /* 目标档不够时向上补一档，保证听力弱的人也能接触到稍难材料 */
+    for (let li = uli + 1; li < LEVELS.length && pick.length < n; li++) {
+      pickFresh(valid.filter((x) => LEVELS.indexOf(x.level) === li), n).forEach((x) => { if (pick.length < n) pick.push(x); });
+    }
     const chosen = pick.length ? pick : shuffle(valid).slice(0, n);
+    chosen.forEach((x) => markAsked(qKey(x.q)));
     return chosen.map((x) => [x.q, x.opts, x.ans, (x.why || '') + (x.level ? '（' + x.level + '）' : ''), x.audio]);
   }
 
@@ -5420,6 +6168,75 @@
     const msg = document.getElementById('lenote-msg' + i);
     if (msg) msg.textContent = '已加入复习计划' + (words.length ? '（' + words.length + ' 个生词）' : '');
     if (inp) inp.value = '';
+  }
+
+  /* ---------- 听写模式：从「听不懂单词」到「听懂完整句子」 ---------- */
+  function openDictation() {
+    const items = listenItems(3);
+    if (!items.length) { toast('听力题库不足，先去完成听力测评'); return; }
+    trackStart();
+    STUDY.open = true;
+    STUDY.day = 0;
+    STUDY.block = 'dict';
+    STUDY.dictItems = items;
+    STUDY.dictOk = {};
+    document.getElementById('studyTag').textContent = 'DICTATION · 听写';
+    document.getElementById('studyTitle').textContent = '逐句听写 · ' + items.length + ' 句';
+    document.getElementById('studyMask').hidden = false;
+    document.body.style.overflow = 'hidden';
+    renderDictation();
+  }
+  function dictNorm(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9' ]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  function renderDictation() {
+    const items = STUDY.dictItems || [];
+    const body = document.getElementById('studyBody');
+    body.innerHTML = '<p class="study-goal">听一句、写一句。先按 1.0× 听一遍，再降到 0.6×/0.8× 逐词确认；写不出来就点「查看原文」并记进听力生词。</p>' +
+      listenRateHtml() +
+      '<div class="quiz-form">' + items.map((it, i) =>
+        '<div class="q-item"><div class="q-item-title">' + (i + 1) + '. 听写这一句</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">' +
+          '<button class="btn btn-soft btn-sm" data-act="dict-play" data-i="' + i + '">播放</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="dict-loop" data-i="' + i + '">单句循环</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="dict-reveal" data-i="' + i + '">查看原文</button>' +
+        '</div>' +
+        '<div class="listen-transcript" id="dictText' + i + '" hidden>' + esc(it[4] || '（暂无原文）') + '</div>' +
+        '<input class="ln-words" id="dictIn' + i + '" placeholder="把你听到的句子写在这里" />' +
+        '<div style="margin-top:8px"><button class="btn btn-primary btn-sm" data-act="dict-check" data-i="' + i + '">检查</button>' +
+        '<span class="hint" id="dictRes' + i + '" style="margin-left:8px"></span></div></div>').join('') + '</div>';
+    document.getElementById('studyFoot').innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="dict-submit">完成听写</button>';
+    body.scrollTop = 0;
+  }
+  function checkDictation(i) {
+    const it = (STUDY.dictItems || [])[i];
+    if (!it) return;
+    const inp = document.getElementById('dictIn' + i);
+    const val = inp ? inp.value : '';
+    if (!String(val).trim()) { toast('先写下你听到的内容'); return; }
+    const ok = dictNorm(val) === dictNorm(it[4]);
+    if (!STUDY.dictOk) STUDY.dictOk = {};
+    STUDY.dictOk[i] = ok;
+    recordPractice('listening', '听写', ok);
+    save();
+    const res = document.getElementById('dictRes' + i);
+    if (res) res.textContent = ok ? '完全正确' : '有出入，点「查看原文」对照，并把没听出的词记下来';
+    const el = document.getElementById('dictText' + i);
+    if (el && !ok) el.hidden = false;
+  }
+  function submitDictation() {
+    const items = STUDY.dictItems || [];
+    let ok = 0;
+    items.forEach((it, i) => { if (STUDY.dictOk && STUDY.dictOk[i]) ok++; });
+    const pct = Math.round((ok / Math.max(1, items.length)) * 100);
+    const body = document.getElementById('studyBody');
+    body.innerHTML = '<div class="done"><div class="done-ring" style="--p:' + pct + '%"><span>' + ok + '/' + items.length + '</span></div>' +
+      '<h3>' + (pct >= 80 ? '听写达标，可以尝试提速' : '继续按 0.8× 逐句精听') + '</h3>' +
+      '<p>听写结果已计入「听力」日常表现。系统会按最近正确率调整听力目标档位。</p>' +
+      '<div class="done-actions"><button class="btn btn-primary" data-act="dict-open">换一组</button>' +
+      '<button class="btn btn-soft" data-act="close-study">完成</button></div></div>';
+    document.getElementById('studyFoot').innerHTML = '';
+    body.scrollTop = 0;
   }
 
   function renderPractice() {
@@ -5643,7 +6460,7 @@
 
   /* ================= 三级学习审核：每日 / 每周 / 阶段 ================= */
   /* 学习进度不由日历决定，而由真实掌握程度决定：
-     每日审核：四个每日模块 + 30 分钟；周六周测 ≥80%
+     每日审核：四个每日模块 + 有效学习时长（45 / 忙碌 30 分钟）；周六周测 ≥80%
      每周审核：每日完成率 25% + 周测 40% + 错题复习 20% + 综合应用 15%，且全部条件达标
      阶段审核：阶段内每周审核通过 + 综合测验 ≥80% + 六项能力达到阶段要求 */
   const GATE_PASS = 80; /* 周测 / 阶段测试通过线：80%；95% 为优秀掌握 */
@@ -5731,20 +6548,21 @@
     /* 到期错题任务若被主动跳过，视为已完成该项复习要求，不阻塞当日达标 */
     const mkSkipped = isCur && (ensureTodayPlan().tasks || []).some((t) => t.type === 'mk' && t.skipped);
     const reviewOk = isCur ? (due === 0 || mkSkipped) : rec.reviewOk !== false;
-    /* 每日有效学习时长硬门槛：≥ 30 分钟（含训练中心）；休息日免测；
+    /* 忙碌模式只算保底学习，记录时长但不解锁下一天 */
+    const busyNow = isCur ? !!ensureTodayPlan().busy : !!rec.busy;
+    const reqMin = busyNow ? BUSY_MIN : DAILY_MIN_REQUIRED;
+    /* 每日有效学习时长门槛：普通 45 分钟 / 忙碌 30 分钟；休息日免测；
        历史已通过但未记录时长的旧数据默认达标，避免锁死进度 */
     const timeMin = isCur ? todayMinutes() : (rec.timeMin != null ? rec.timeMin : null);
     const timeOk = rest
       ? true
       : isCur
-        ? timeMin >= DAILY_MIN_REQUIRED
+        ? timeMin >= reqMin
         : (rec.timeOk != null ? rec.timeOk : !!rec.passed);
-    /* 忙碌模式只算保底学习，记录时长但不解锁下一天 */
-    const busyNow = isCur ? !!ensureTodayPlan().busy : !!rec.busy;
     return {
       d: d, rest: rest, tasksTotal: ps.total, tasksDone: ps.done, tasksOk: tasksOk,
       blocksOk: blocksOk, quizPct: quizPct, quizOk: quizOk, due: due, reviewOk: reviewOk,
-      timeMin: timeMin, timeOk: timeOk, busy: busyNow,
+      timeMin: timeMin, timeOk: timeOk, reqMin: reqMin, busy: busyNow,
       /* 课程进度与学习时长分开：达标只看必学任务，时长如实记录 */
       passed: !busyNow && blocksOk && tasksOk && quizOk
     };
@@ -6224,7 +7042,7 @@
       <div>
         <div class="eyebrow">学习进阶 · 三级审核</div>
         <h3>当前：第 ${d} 天 · 第 ${w} 周 · ${STAGE_REQ[st].name}</h3>
-        <p class="muted">${a.passed ? '今日审核已通过，第 ' + Math.min(30, d + 1) + ' 天已解锁。' : '审核锁定中：完成四个每日模块并达到 30 分钟后，才解锁下一天（周六还需周测 ≥80%）。'}</p>
+        <p class="muted">${a.passed ? '今日审核已通过，第 ' + Math.min(30, d + 1) + ' 天已解锁。' : '审核锁定中：完成今日必学模块并达到有效学习时长（普通 45 分钟 / 忙碌 30 分钟）后，才解锁下一天（周六还需周测 ≥80%）。'}</p>
         <div class="gate-lock-chip ${a.passed ? 'ok' : 'no'}">${a.passed ? '今日已通过' : '审核锁定中'}</div>
       </div>
       <div class="gate-rate-grid">
@@ -6629,6 +7447,27 @@
         if (box) box.querySelectorAll('.self-acts button').forEach((b) => b.classList.toggle('on', b === t));
         break;
       }
+      case 'skill-drill': openSkillDrill(t.dataset.skill); break;
+      case 'skill-drill-submit': submitSkillDrill(); break;
+      case 'speak-open': openSpeakTrain(); break;
+      case 'speak-close': closeSpeakTrain(); break;
+      case 'speak-demo': if (SPEAK.item && SPEAK.item.sample) speak(SPEAK.item.sample, 0.9); break;
+      case 'speak-record': speakRecord(); break;
+      case 'speak-play': {
+        if (!SPEAK.url) { toast('还没有录音，先点「开始录音」'); break; }
+        const a = new Audio(SPEAK.url);
+        a.play();
+        break;
+      }
+      case 'speak-sample': { const el = document.getElementById('speakSample'); if (el) el.hidden = !el.hidden; break; }
+      case 'speak-rate': speakRate(t.dataset.v); break;
+      case 'resume': {
+        const r = S.resume;
+        if (!r || r.date !== todayStr()) { toast('今天还没有可续学的记录'); break; }
+        openStudy(r.day, r.block);
+        break;
+      }
+      case 'ai-tutor': aiTutorRun(); break;
       case 'assess': startAssessment(t.dataset.skill); break;
       case 'assess-back': ASSESS.on = false; ASSESS.result = null; renderTest(); break;
       case 'assess-retest': startAssessment(ASSESS.skill); break;
@@ -6656,6 +7495,17 @@
       case 'focus-submit': submitFocus(); break;
       case 'play-s': if (STUDY.meta && STUDY.meta.ls) playListen(STUDY.meta.ls[Number(t.dataset.i)][0], Number(t.dataset.i), false); break;
       case 'play-q': { const it = (STUDY.quizItems || [])[Number(t.dataset.i)]; if (it && it[4]) playListen(it[4], -1, false); break; }
+      case 'dict-open': openDictation(); break;
+      case 'dict-play': { const it = (STUDY.dictItems || [])[Number(t.dataset.i)]; if (it && it[4]) playListen(it[4], Number(t.dataset.i), false); break; }
+      case 'dict-loop': {
+        const i = Number(t.dataset.i);
+        if (STUDY.listenLoop === i) { listenStop(); }
+        else { listenStop(); STUDY.listenLoop = i; const it = (STUDY.dictItems || [])[i]; if (it) playListen(it[4], i, true); }
+        break;
+      }
+      case 'dict-reveal': { const el = document.getElementById('dictText' + t.dataset.i); if (el) el.hidden = !el.hidden; break; }
+      case 'dict-check': checkDictation(Number(t.dataset.i)); break;
+      case 'dict-submit': submitDictation(); break;
       case 'listen-submit': listenStop(); submitListen(); break;
       case 'listen-again': renderListen(); break;
       case 'listen-rate': {
@@ -6760,9 +7610,10 @@
       }
       case 'ai-test': aiTest(t); break;
       case 'ver-switch': {
-        const p = t.dataset.path;
-        if (!p) break;
-        if (confirm('切换到旧版本会重新加载页面。\n\n学习数据保存在本机，不会丢失；但旧版本可能无法识别新版本的数据字段。\n\n建议先导出备份。确定继续？')) location.href = p;
+        const sel = document.getElementById('verSelect');
+        const p = (sel ? sel.value : '') || t.dataset.path || '';
+        if (!p) { toast('当前已经是 v' + APP_VERSION); break; }
+        if (confirm('切换到该版本会重新加载页面。\n\n学习数据保存在本机，不会丢失；但旧版本可能无法识别新版本的数据字段。\n\n确定继续？')) location.href = p;
         break;
       }
       case 'ver-rollback': {
@@ -6813,6 +7664,9 @@
       case 'gh-sync': syncPush(false); syncPull(); break;
       case 'gh-disconnect': syncDisconnect(); break;
       case 'repo-backup': backupCodeToRepo(); break;
+      case 'publish-run': publishRun(); break;
+      case 'member-add': memberAdd(); break;
+      case 'member-role': memberRole(t.dataset.id, t.dataset.role); break;
       case 'restore-open': showRestorePrompt(); break;
       case 'restore-yes': restoreFromCloud(); break;
       case 'restore-no':
