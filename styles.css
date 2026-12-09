@@ -1001,3 +1001,23 @@ a { color: var(--brand); }
 
 /* 版本选择下拉框 */
 .ver-select { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; background: #fff; color: #1f2d4d; font-family: inherit; }
+
+/* ===== v1.1.0 能力引擎 / 督学 / 发布中心 ===== */
+.profile-facts { font-size: 12.5px; color: var(--muted); margin: 6px 0 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.profile-target { font-size: 12px; color: #3b5bdb; background: #eef2ff; border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; }
+.ability-target { font-size: 11px; color: #9aa6bc; min-width: 44px; text-align: right; }
+.mr-tag.ok-tag { color: #0ca678; background: #e6fcf5; }
+.coach-banner, .resume-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 18px; border: 1px solid #ffe3bf; background: linear-gradient(120deg, #fff9f0, #ffffff); }
+.resume-banner { border-color: #cfe0ff; background: linear-gradient(120deg, #f3f7ff, #ffffff); }
+.cb-tag.coach { background: #fff4e0; color: #b97700; }
+.cb-tag.resume { background: #e7f0ff; color: #1971c2; }
+.coach-banner h3, .resume-banner h3 { margin: 6px 0 4px; font-size: 16px; }
+.speak-acts { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 8px; }
+.speak-self { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fbfcff; }
+
+/* v1.1.0 身份标识 */
+.chip.chip-admin { background: #fff4e0; color: #b97700; border-color: #ffe0b2; font-weight: 600; }
+.role-badge { font-size: 12px; font-weight: 600; border-radius: 999px; padding: 3px 10px; }
+.role-badge.admin { background: #fff4e0; color: #b97700; }
+.role-badge.member { background: #eef2ff; color: #3b5bdb; }
+.role-badge.guest { background: #f1f3f5; color: #868e96; }
