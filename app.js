@@ -54,7 +54,7 @@
      只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
   const APP_VERSION = '1.0.2';
   /* 构建标记：每次部署换一个，用于判断「打了 tag 之后代码是否又有改动」并刷新缓存 */
-  const BUILD_ID = '20261210c';
+  const BUILD_ID = '20261210f';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
     { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
@@ -356,7 +356,52 @@
   let lastAudio = null;
   function englishVoice() {
     const vs = ('speechSynthesis' in window && speechSynthesis.getVoices()) || [];
-    return vs.find((x) => /en-GB/i.test(x.lang)) || vs.find((x) => /en[-_]US/i.test(x.lang)) || vs.find((x) => /^en/i.test(x.lang)) || null;
+    /* 优先选择吐字清晰的语音，避免系统 SAPI 吞掉词首的 /s/ 等辅音 */
+    const prefer = [
+      /Google US English/i,
+      /Microsoft (Aria|Jenny|Guy|Ana|Christopher|Eric)/i,
+      /Samantha/i,
+      /Google UK English/i,
+      /en[-_]US/i,
+      /en[-_]GB/i
+    ];
+    for (let i = 0; i < prefer.length; i++) {
+      const v = vs.find((x) => prefer[i].test(x.name) || prefer[i].test(x.lang));
+      if (v) return v;
+    }
+    return vs.find((x) => /^en/i.test(x.lang)) || null;
+  }
+  function isSingleWord(t) {
+    return /^[A-Za-z][A-Za-z'’\-]*$/.test(String(t || '').trim());
+  }
+  /* 单个单词优先用在线发音：音频文件完整，不会像系统 TTS 那样吞掉词首辅音 */
+  function speakWordOnline(word, rate, done) {
+    try {
+      if (speakStartTimer) { clearTimeout(speakStartTimer); speakStartTimer = null; }
+      try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+      if (lastAudio) { try { lastAudio.pause(); } catch (e) { /* ignore */ } }
+      const a = new Audio('https://dict.youdao.com/dictvoice?type=2&audio=' + encodeURIComponent(word));
+      lastAudio = a;
+      let settled = false;
+      const finish = function () {
+        if (settled) return;
+        settled = true;
+        if (typeof done === 'function') done();
+      };
+      const fallback = function () {
+        if (settled) return;
+        settled = true;
+        ttsSpeak(word, rate, done);
+      };
+      a.onended = finish;
+      a.onerror = fallback;
+      try { a.playbackRate = Math.max(0.6, Math.min(1.3, Number(rate) || 1)); } catch (e) { /* ignore */ }
+      const p = a.play();
+      if (p && p.catch) p.catch(fallback);
+      setTimeout(function () { if (!settled && (a.paused || a.currentTime === 0)) fallback(); }, 2500);
+    } catch (e) {
+      ttsSpeak(word, rate, done);
+    }
   }
   /* 浏览器语音不可用时，用在线发音兜底，保证听力训练一定有声音 */
   function speakFallback(text, done) {
@@ -374,14 +419,11 @@
     } catch (e) { /* ignore */ }
   }
   let speakTimer = null;
+  let speakStartTimer = null;
   let lastSpeak = { text: '', at: 0 };
-  function speak(text, rate, done) {
+  function ttsSpeak(text, rate, done) {
     if (!text) return;
     const t = String(text);
-    const now = Date.now();
-    /* 400ms 内重复请求同一内容只朗读一次，避免多处触发叠加成重复播报 */
-    if (lastSpeak.text === t && now - lastSpeak.at < 400) return;
-    lastSpeak = { text: t, at: now };
     if (!('speechSynthesis' in window)) { speakFallback(t, done); return; }
     if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; }
     try {
@@ -389,7 +431,7 @@
       if (!v) { speakFallback(t, done); return; }
       const u = new SpeechSynthesisUtterance(t);
       u.lang = 'en-GB';
-      u.rate = rate || S.speechRate || 0.9;
+      u.rate = Math.min(rate || S.speechRate || 0.9, isSingleWord(t) ? 0.9 : 1.2);
       u.volume = 1;
       u.pitch = 1;
       u.voice = v;
@@ -405,7 +447,12 @@
       };
       u.onerror = function () { if (!started) speakFallback(t, done); };
       speechSynthesis.cancel();
-      speechSynthesis.speak(u);
+      /* 取消后立刻 speak 会截掉词首辅音（如 smile 的 /s/），留一点缓冲再开始 */
+      if (speakStartTimer) clearTimeout(speakStartTimer);
+      speakStartTimer = setTimeout(function () {
+        speakStartTimer = null;
+        try { speechSynthesis.speak(u); } catch (e) { speakFallback(t, done); }
+      }, 110);
       /* 仅当 3 秒内既没开始也没结束时才判定为静默失败，避免读到一半被在线发音打断造成重复 */
       speakTimer = setTimeout(function () {
         speakTimer = null;
@@ -415,6 +462,18 @@
       speakFallback(t, done);
     }
   }
+  function speak(text, rate, done) {
+    if (!text) return;
+    const t = String(text);
+    const now = Date.now();
+    /* 400ms 内重复请求同一内容只朗读一次，避免多处触发叠加成重复播报 */
+    if (lastSpeak.text === t && now - lastSpeak.at < 400) return;
+    lastSpeak = { text: t, at: now };
+    if (speakStartTimer) { clearTimeout(speakStartTimer); speakStartTimer = null; }
+    /* 单个单词走在线音频，词首辅音更完整；失败自动退回系统语音 */
+    if (isSingleWord(t)) { speakWordOnline(t.trim(), rate, done); return; }
+    ttsSpeak(t, rate, done);
+  }
 
   /* ================= 听力播放（倍速 / 单句循环 / 在线兜底） ================= */
   let listenTimer = null;
@@ -422,6 +481,7 @@
   function listenRate() { return Number(S.listenRate) || 1; }
   function listenStop() {
     if (STUDY) STUDY.listenLoop = -1;
+    if (speakStartTimer) { clearTimeout(speakStartTimer); speakStartTimer = null; }
     if (listenTimer) { clearTimeout(listenTimer); listenTimer = null; }
     if (listenAudio) { try { listenAudio.pause(); } catch (e) { /* ignore */ } listenAudio = null; }
     try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
@@ -2661,13 +2721,20 @@
     if (!s || VAGUE_POINTS.test(s)) return '';
     return s;
   }
+  /* 还原常见缩写，便于识别 I'm working / you're playing / he's reading */
+  function normEn(s) {
+    return String(s == null ? '' : s).replace(/[’]/g, "'")
+      .replace(/\bI'm\b/gi, 'I am')
+      .replace(/\b(you|we|they)'re\b/gi, '$1 are')
+      .replace(/\b(he|she|it)'s\b/gi, '$1 is');
+  }
   /* 从原题、正确选项和解析里推断真实考点，避免显示“语法基础” */
   function inferGrammarPoint(m) {
     const own = cleanPointName(m.topic) || cleanPointName(m.errType);
     if (own) return own;
     const opts = (m.opts || []).join(' ');
     const correct = (m.opts && m.ans != null && m.opts[m.ans]) ? m.opts[m.ans] : '';
-    const text = [m.q, correct, opts, m.why].join(' ');
+    const text = normEn([m.q, correct, opts, m.why].join(' '));
     for (let i = 0; i < GRAMMAR_HINTS.length; i++) {
       if (GRAMMAR_HINTS[i].re.test(text)) return GRAMMAR_HINTS[i].name;
     }
@@ -2685,7 +2752,7 @@
     const h = GRAMMAR_HINTS.find((x) => x.name === point);
     let matched = null;
     if (h) {
-      matched = h.re.test(t);
+      matched = h.re.test(normEn(t));
       notes.push(matched
         ? '已检测到「' + point + '」结构：' + h.rule
         : '没有检测到「' + point + '」结构，需要：' + h.rule + '（例：' + h.example + '）');
@@ -3424,9 +3491,13 @@
   /* ================= 本地账号（只读门禁） ================= */
   const AUTH_KEY = 'lexipath.auth.v1';
   const SESSION_KEY = 'lexipath.auth.session';
-  const AUTH = { account: null, accounts: [] };
+  const ADMIN_ID = '17671755271';
+  const MEMBERS_FILE = 'members.json';
+  const MEMBERS_REPO_FALLBACK = 'xuyunhao3/lexipath';
+  const BANS_CACHE_KEY = 'lexipath.bans.v1';
+  const AUTH = { account: null, accounts: [], reg: false };
   /* 未登录时仍可切换页面查看，但不能执行任何功能按钮 */
-  const AUTH_FREE_ACTS = { nav: 1, go: 1, 'auth-open': 1, 'auth-close': 1, 'auth-submit': 1 };
+  const AUTH_FREE_ACTS = { nav: 1, go: 1, 'auth-open': 1, 'auth-register': 1, 'auth-close': 1, 'auth-submit': 1 };
   /* 本地多账号：第一个注册的账号是本机管理员，后续添加的成员默认非管理员。
      只有管理员能看到并使用「发布中心」（代码备份 + 打 tag）。 */
   function loadAuth() {
@@ -3445,15 +3516,112 @@
     }
     let sid = '';
     try { const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); sid = s && s.id; } catch (e) { sid = ''; }
-    /* 兜底：本机至少要有一个管理员；旧数据缺角色时把最早创建的账号设为管理员 */
-    if (AUTH.accounts.length && !AUTH.accounts.some((a) => a.role === 'admin')) {
-      AUTH.accounts.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))[0].role = 'admin';
-      saveAuth();
-    }
+    /* 管理员固定为 ADMIN_ID，其余账号一律普通成员，不能提升 */
+    let roleChanged = false;
+    AUTH.accounts.forEach((a) => {
+      const want = a.identifier === ADMIN_ID ? 'admin' : 'member';
+      if (a.role !== want) { a.role = want; roleChanged = true; }
+    });
+    if (roleChanged) saveAuth();
     AUTH.account = AUTH.accounts.find((a) => a.id === sid) || AUTH.accounts[0] || null;
   }
   function saveAuth() {
     localStorage.setItem(AUTH_KEY, JSON.stringify({ ver: 2, accounts: AUTH.accounts }));
+  }
+  /* ---------- 成员名单（GitHub 公共名单） ---------- */
+  function maskId(id) {
+    const s = String(id || '');
+    if (/^1\d{10}$/.test(s)) return s.slice(0, 3) + '****' + s.slice(-4);
+    if (s.indexOf('@') > 0) { const p = s.split('@'); return p[0].slice(0, 2) + '***@' + p[1]; }
+    return s.length > 4 ? s.slice(0, 2) + '***' + s.slice(-2) : s;
+  }
+  async function memberHash(id) {
+    if (!(window.crypto && crypto.subtle)) return '';
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('lexipath:' + String(id || '').trim().toLowerCase()));
+    return Array.prototype.map.call(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
+  }
+  function membersRepo() {
+    return (S.repo && S.repo.path) || MEMBERS_REPO_FALLBACK;
+  }
+  function membersBranch() {
+    return (S.repo && S.repo.branch) || 'main';
+  }
+  async function fetchWithTimeout(url, ms) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), ms || 5000) : null;
+    try {
+      return await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  async function remoteMembers() {
+    try {
+      const url = 'https://raw.githubusercontent.com/' + membersRepo() + '/' + membersBranch() + '/' + MEMBERS_FILE + '?t=' + Date.now();
+      const res = await fetchWithTimeout(url, 5000);
+      if (!res.ok) return null;
+      const j = await res.json();
+      return Array.isArray(j.members) ? j.members : null;
+    } catch (e) { return null; }
+  }
+  async function bannedHashes() {
+    let cache = null;
+    try { cache = JSON.parse(localStorage.getItem(BANS_CACHE_KEY) || 'null'); } catch (e) { cache = null; }
+    if (cache && Array.isArray(cache.hashes) && Date.now() - (cache.at || 0) < 10 * 60 * 1000) return cache.hashes;
+    const list = await remoteMembers();
+    if (!list) return cache && Array.isArray(cache.hashes) ? cache.hashes : [];
+    const hashes = list.filter((m) => m && m.banned && m.hash).map((m) => m.hash);
+    try { localStorage.setItem(BANS_CACHE_KEY, JSON.stringify({ at: Date.now(), hashes: hashes })); } catch (e) { /* ignore */ }
+    return hashes;
+  }
+  async function isBannedIdentifier(id) {
+    const h = await memberHash(id);
+    if (!h) return false;
+    const arr = await bannedHashes();
+    return arr.indexOf(h) >= 0;
+  }
+  async function buildMembersPayload() {
+    const members = [];
+    for (let i = 0; i < AUTH.accounts.length; i++) {
+      const a = AUTH.accounts[i];
+      members.push({
+        hash: await memberHash(a.identifier),
+        mask: maskId(a.identifier),
+        role: a.identifier === ADMIN_ID ? 'admin' : 'member',
+        createdAt: a.createdAt || 0,
+        banned: !!a.banned
+      });
+    }
+    const map = {};
+    (await remoteMembers() || []).forEach((m) => { if (m && m.hash) map[m.hash] = m; });
+    members.forEach((m) => { if (m.hash) map[m.hash] = m; });
+    return { updatedAt: Date.now(), members: Object.keys(map).map((k) => map[k]) };
+  }
+  async function syncMembers(silent) {
+    if (!isAdmin()) { if (!silent) toast('只有管理员可以同步成员名单'); return false; }
+    const repo = (S.repo && S.repo.path) || '';
+    const token = (S.repo && S.repo.token) || '';
+    if (!repo || !token) { if (!silent) toast('先在「代码备份」里配置仓库与 Token'); return false; }
+    try {
+      const payload = await buildMembersPayload();
+      await repoPutFile(repo, membersBranch(), token, MEMBERS_FILE, JSON.stringify(payload, null, 2));
+      S.repo.membersSyncAt = Date.now();
+      save(true);
+      try {
+        localStorage.setItem(BANS_CACHE_KEY, JSON.stringify({ at: Date.now(), hashes: payload.members.filter((m) => m.banned).map((m) => m.hash) }));
+      } catch (e) { /* ignore */ }
+      if (!silent) toast('成员名单已同步到 GitHub');
+      return true;
+    } catch (e) {
+      if (!silent) toast('同步成员名单失败：' + e.message);
+      return false;
+    }
+  }
+  let memberSyncTimer = null;
+  function scheduleMemberSync() {
+    if (!isAdmin() || !S.repo || !S.repo.token) return;
+    if (memberSyncTimer) clearTimeout(memberSyncTimer);
+    memberSyncTimer = setTimeout(() => { memberSyncTimer = null; syncMembers(true); }, 800);
   }
   function isAdmin() {
     return !!(isAuthed() && AUTH.account && AUTH.account.role === 'admin');
@@ -3485,19 +3653,20 @@
       el.className = 'auth-mask';
       document.body.appendChild(el);
     }
-    const reg = !AUTH.accounts.length;
+    const reg = AUTH.reg || !AUTH.accounts.length;
     const only = !reg && AUTH.accounts.length === 1 ? AUTH.accounts[0].identifier : '';
     el.innerHTML = '<div class="auth-card">' +
-      '<div class="auth-head"><h3>' + (reg ? '创建本机管理员账号' : '登录') + '</h3><button class="auth-x" data-act="auth-close">×</button></div>' +
+      '<div class="auth-head"><h3>' + (reg ? '注册账号' : '登录') + '</h3><button class="auth-x" data-act="auth-close">×</button></div>' +
       '<p class="auth-note">' + (reg
-        ? '账号只保存在本机浏览器。第一个创建的账号是本机管理员，拥有代码上传与发布权限；成员的账号只能学习，不能发布。密码加密保存，忘记后无法找回。'
+        ? '账号只保存在本机浏览器。管理员固定为 ' + ADMIN_ID + '，用该账号注册即为管理员；其他账号注册后均为普通成员，只能学习，不能上传代码。密码加密保存，忘记后无法找回。'
         : '本机已有 ' + AUTH.accounts.length + ' 个账号。输入账号名与密码登录；忘记密码只能清空本机数据重新注册。') + '</p>' +
       (msg ? '<p class="auth-err" style="color:#1971c2">' + esc(msg) + '</p>' : '') +
       '<label class="auth-field">手机号 / 邮箱 / 用户名<input id="authId" autocomplete="username" value="' + esc(only) + '" placeholder="例如 138xxxxxxxx、you@mail.com 或 yourname" /></label>' +
       '<label class="auth-field">密码<input id="authPw" type="password" autocomplete="' + (reg ? 'new-password' : 'current-password') + '" placeholder="至少 6 位" /></label>' +
       (reg ? '<label class="auth-field">确认密码<input id="authPw2" type="password" autocomplete="new-password" placeholder="再输入一次" /></label>' : '') +
       '<p class="auth-err" id="authErr"></p>' +
-      '<button class="btn btn-primary btn-block" data-act="auth-submit">' + (reg ? '创建并登录' : '登录') + '</button>' +
+      '<button class="btn btn-primary btn-block" data-act="auth-submit">' + (reg ? '注册并登录' : '登录') + '</button>' +
+      (!reg ? '<button class="btn btn-ghost btn-block" style="margin-top:8px" data-act="auth-register">没有账号？注册成员账号</button>' : '') +
       '</div>';
     const pw = document.getElementById('authPw');
     if (pw) pw.focus();
@@ -3528,18 +3697,22 @@
     const pw = pwEl ? pwEl.value : '';
     const pw2 = pw2El ? pw2El.value : '';
     try {
-      if (!AUTH.accounts.length) {
+      const reg = AUTH.reg || !AUTH.accounts.length;
+      if (reg) {
         const okPhone = /^1[3-9]\d{9}$/.test(id);
         const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id);
         const okName = /^[\w\u4e00-\u9fa5.\-]{2,20}$/.test(id);
         if (!okPhone && !okEmail && !okName) throw new Error('请输入手机号、邮箱或 2–20 位用户名');
         if (pw.length < 6) throw new Error('密码至少 6 位');
         if (pw !== pw2) throw new Error('两次输入的密码不一致');
+        if (AUTH.accounts.some((a) => a.identifier === id)) throw new Error('这个账号名已存在');
+        if (await isBannedIdentifier(id)) throw new Error('该账号已被管理员拉黑，无法注册或登录');
         const salt = authSalt();
         const hash = await authHash(pw, salt);
-        const acc = { id: 'a' + Date.now(), identifier: id, salt: salt, hash: hash, role: 'admin', createdAt: Date.now() };
+        const acc = { id: 'a' + Date.now(), identifier: id, salt: salt, hash: hash, role: id === ADMIN_ID ? 'admin' : 'member', banned: false, createdAt: Date.now() };
         AUTH.accounts.push(acc);
         AUTH.account = acc;
+        AUTH.reg = false;
         saveAuth();
         localStorage.setItem(SESSION_KEY, JSON.stringify({ id: acc.id, at: Date.now() }));
       } else {
@@ -3547,6 +3720,12 @@
         if (!acc) throw new Error('账号或密码不正确');
         const hash = await authHash(pw, acc.salt);
         if (hash !== acc.hash) throw new Error('账号或密码不正确');
+        if (acc.banned) throw new Error('该账号已被管理员拉黑，无法登录');
+        if (await isBannedIdentifier(acc.identifier)) {
+          acc.banned = true;
+          saveAuth();
+          throw new Error('该账号已被管理员拉黑，无法登录');
+        }
         AUTH.account = acc;
         localStorage.setItem(SESSION_KEY, JSON.stringify({ id: acc.id, at: Date.now() }));
       }
@@ -3554,6 +3733,7 @@
       updateAuthUI();
       switchView(currentView);
       toast(AUTH.account && AUTH.account.role === 'admin' ? '已登录（管理员）' : '已登录');
+      if (isAdmin()) scheduleMemberSync();
       if (!localStorage.getItem(SYNC_INIT_KEY) && !hasLocalProgress() && !syncOn()) setTimeout(showRestorePrompt, 600);
     } catch (e) {
       if (err) err.textContent = e.message;
@@ -3566,42 +3746,30 @@
   }
 
   /* ---------- 管理员：成员管理 ---------- */
-  async function memberAdd() {
-    if (!isAdmin()) { toast('只有管理员可以添加成员'); return; }
-    const idEl = document.getElementById('memId');
-    const pwEl = document.getElementById('memPw');
-    const err = document.getElementById('memErr');
-    const id = idEl ? idEl.value.trim() : '';
-    const pw = pwEl ? pwEl.value : '';
-    try {
-      const okPhone = /^1[3-9]\d{9}$/.test(id);
-      const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id);
-      const okName = /^[\w\u4e00-\u9fa5.\-]{2,20}$/.test(id);
-      if (!okPhone && !okEmail && !okName) throw new Error('请输入手机号、邮箱或 2–20 位用户名');
-      if (pw.length < 6) throw new Error('密码至少 6 位');
-      if (AUTH.accounts.some((a) => a.identifier === id)) throw new Error('这个账号名已存在');
-      const salt = authSalt();
-      const hash = await authHash(pw, salt);
-      AUTH.accounts.push({ id: 'm' + Date.now(), identifier: id, salt: salt, hash: hash, role: 'member', createdAt: Date.now() });
-      saveAuth();
-      renderSettings();
-      toast('成员账号已添加（非管理员，不能上传代码）');
-    } catch (e) {
-      if (err) err.textContent = e.message;
-    }
-  }
-  function memberRole(id, role) {
-    if (!isAdmin()) { toast('只有管理员可以修改角色'); return; }
+  function memberBan(id) {
+    if (!isAdmin()) { toast('只有管理员可以管理成员'); return; }
     const a = AUTH.accounts.find((x) => x.id === id);
     if (!a) return;
-    if (a.role === 'admin' && role !== 'admin') {
-      const admins = AUTH.accounts.filter((x) => x.role === 'admin');
-      if (admins.length <= 1) { toast('至少要保留一个管理员账号'); return; }
-    }
-    a.role = role;
+    if (a.identifier === ADMIN_ID) { toast('不能拉黑管理员账号'); return; }
+    a.banned = !a.banned;
     saveAuth();
     renderSettings();
-    toast('角色已更新为' + (role === 'admin' ? '管理员' : '普通成员'));
+    toast(a.banned ? '已拉黑 ' + maskId(a.identifier) + '，该账号将无法登录' : '已解除拉黑 ' + maskId(a.identifier));
+    syncMembers(true);
+  }
+  async function renderCloudMembers() {
+    const box = document.getElementById('cloudMembers');
+    if (!box) return;
+    const list = await remoteMembers();
+    if (!list) {
+      box.innerHTML = '<p class="hint">读取云端名单失败：仓库需为公开仓库才能被成员端读取，或当前网络不可用。</p>';
+      return;
+    }
+    box.innerHTML = list.length
+      ? list.map((m) => '<div class="list-row"><div><b>' + esc(m.mask || '成员') + '</b>' +
+          '<div class="muted">' + (m.role === 'admin' ? '管理员' : '普通成员') + ' · ' + (m.banned ? '已拉黑' : '正常') +
+          (m.createdAt ? ' · ' + fmtCN(new Date(m.createdAt)) : '') + '</div></div></div>').join('')
+      : '<p class="hint">云端还没有成员记录。管理员登录后会自动同步本机成员。</p>';
   }
   /* 发布：备份代码并按当前工作版本打 tag；成功后版本号自动 +1 */
 
@@ -3622,17 +3790,19 @@
       </div>
       ${isAdmin() ? `<div class="card" style="max-width:760px;margin-top:18px">
         <div class="card-head"><h3>成员账号</h3><span class="hint">本机共 ${AUTH.accounts.length} 个</span></div>
-        <p class="hint" style="margin-bottom:10px">管理员可以添加成员并设置角色。成员只能学习，不能上传代码或发布。</p>
+        <p class="hint" style="margin-bottom:10px">管理员固定为 <b>${ADMIN_ID}</b>，不能新增或提升其他管理员。成员请自行在登录框注册；拉黑后该账号将无法登录。</p>
         ${AUTH.accounts.map((a) => '<div class="list-row"><div><b>' + esc(a.identifier) + '</b>' +
-          '<div class="muted">' + (a.role === 'admin' ? '管理员' : '普通成员') + (a.id === (AUTH.account && AUTH.account.id) ? ' · 当前登录' : '') + '</div></div>' +
-          '<div style="display:flex;gap:6px"><button class="btn btn-ghost btn-sm" data-act="member-role" data-id="' + a.id + '" data-role="' + (a.role === 'admin' ? 'member' : 'admin') + '">' +
-          (a.role === 'admin' ? '设为成员' : '设为管理员') + '</button></div></div>').join('')}
-        <div class="ai-config" style="margin-top:10px">
-          <label>新成员账号<input id="memId" placeholder="手机号 / 邮箱 / 用户名" /></label>
-          <label>初始密码<input id="memPw" type="password" placeholder="至少 6 位" /></label>
+          '<div class="muted">' + (a.role === 'admin' ? '管理员' : '普通成员') +
+          (a.createdAt ? ' · 注册于 ' + fmtCN(new Date(a.createdAt)) : '') +
+          (a.banned ? ' · <span style="color:#e03131">已拉黑</span>' : '') +
+          (a.id === (AUTH.account && AUTH.account.id) ? ' · 当前登录' : '') + '</div></div>' +
+          (a.role === 'admin' ? '' : '<div style="display:flex;gap:6px"><button class="btn ' + (a.banned ? 'btn-soft' : 'btn-ghost') + ' btn-sm" data-act="member-ban" data-id="' + a.id + '">' +
+          (a.banned ? '解除拉黑' : '拉黑') + '</button></div>') + '</div>').join('')}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button class="btn btn-soft btn-sm" data-act="members-sync">同步成员名单到 GitHub</button>
+          <button class="btn btn-ghost btn-sm" data-act="members-refresh">刷新云端成员</button>
         </div>
-        <p class="auth-err" id="memErr"></p>
-        <button class="btn btn-soft btn-sm" data-act="member-add">添加成员</button>
+        <div id="cloudMembers" style="margin-top:8px"></div>
       </div>` : ''}
       <div class="card" style="max-width:760px;margin-top:18px">
         <div class="card-head"><h3>学习设置</h3></div>
@@ -3781,6 +3951,7 @@
           学习数据仅保存在当前浏览器中，不会上传到任何服务器。
         </p>
       </div>`;
+    if (isAdmin()) renderCloudMembers();
   }
 
   /* ================= 分级测评 ================= */
@@ -7482,6 +7653,7 @@
     }
     switch (act) {
       case 'auth-open': openAuth(''); break;
+      case 'auth-register': closeAuth(); AUTH.reg = true; openAuth(''); break;
       case 'auth-close': closeAuth(); break;
       case 'auth-submit': authSubmit(); break;
       case 'auth-logout': authLogout(); break;
@@ -7822,8 +7994,9 @@
       case 'repo-backup': backupCodeToRepo(); break;
       case 'publish-run': publishRun(); break;
       case 'ver-bump': verBump(); break;
-      case 'member-add': memberAdd(); break;
-      case 'member-role': memberRole(t.dataset.id, t.dataset.role); break;
+      case 'member-ban': memberBan(t.dataset.id); break;
+      case 'members-sync': syncMembers(false); break;
+      case 'members-refresh': renderCloudMembers(); break;
       case 'restore-open': showRestorePrompt(); break;
       case 'restore-yes': restoreFromCloud(); break;
       case 'restore-no':
