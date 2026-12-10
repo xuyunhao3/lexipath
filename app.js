@@ -50,6 +50,8 @@
   WORDS.forEach((w) => { if (TOPICS.indexOf(w.topic) === -1) TOPICS.push(w.topic); });
 
   /* ================= 版本 ================= */
+  /* 版本规则：日常改动不升版本号，所有改动都归在当前版本；
+     只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
   const APP_VERSION = '1.0.2';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
@@ -66,6 +68,7 @@
       profile: {}, profileHistory: [], focus: {}, plan: null, recentQ: [],
       gate: { ver: 1, days: {}, weeks: {}, stages: {} }, dailyLog: {},
       perf: {}, writeLog: [], speakLog: [], resume: null, metrics: {},
+      meta: { version: '', lastReleased: '' },
       ai: { baseUrl: 'https://api.siliconflow.cn/v1', apiKey: '', model: 'Qwen/Qwen2.5-7B-Instruct' },
       sync: { token: '', gistId: '', user: '', lastSyncAt: 0 },
       repo: { path: '', branch: 'main', token: '', lastBackupAt: 0 },
@@ -96,6 +99,7 @@
         if (!st.plan24.monthly || typeof st.plan24.monthly !== 'object') st.plan24.monthly = {};
         if (!st.repo || typeof st.repo !== 'object') st.repo = { path: '', branch: 'main', token: '', lastBackupAt: 0 };
         if (!st.perf || typeof st.perf !== 'object') st.perf = {};
+        if (!st.meta || typeof st.meta !== 'object') st.meta = { version: '', lastReleased: '' };
         if (!Array.isArray(st.writeLog)) st.writeLog = [];
         if (!Array.isArray(st.speakLog)) st.speakLog = [];
         if (!st.metrics || typeof st.metrics !== 'object') st.metrics = {};
@@ -113,6 +117,19 @@
   }
 
   /* ================= 工具 ================= */
+  function verNum(v) {
+    return String(v || '').split('.').reduce((a, x) => a * 1000 + (Number(x) || 0), 0);
+  }
+  /* 当前工作版本：取代码版本与本机已发布版本中较大的一个 */
+  function curVer() {
+    const a = APP_VERSION;
+    const b = (S.meta && S.meta.version) || '';
+    return b && verNum(b) > verNum(a) ? b : a;
+  }
+  function bumpVer(v) {
+    const p = String(v || '0.0.0').split('.').map((x) => Number(x) || 0);
+    return p[0] + '.' + p[1] + '.' + ((p[2] || 0) + 1);
+  }
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function dateStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function todayStr() { return dateStr(new Date()); }
@@ -1247,9 +1264,9 @@
     }
     document.getElementById('sideTest').textContent = lv ? '重新测评' : '前往测评';
     const av = document.getElementById('appVer');
-    if (av) av.textContent = 'v' + APP_VERSION;
+    if (av) av.textContent = 'v' + curVer();
     const vc = document.getElementById('verChip');
-    if (vc) vc.textContent = 'v' + APP_VERSION;
+    if (vc) vc.textContent = 'v' + curVer();
   }
 
   function switchView(name) {
@@ -2619,9 +2636,66 @@
     }
   }
 
+  /* ---------- 语法考点识别与造句检测 ---------- */
+  const GRAMMAR_HINTS = [
+    { name: '现在完成进行时', re: /\b(have|has)\s+been\s+\w+ing\b/i, rule: 'have/has been + 动词-ing', example: 'She has been reading for two hours.' },
+    { name: '现在完成时', re: /\b(have|has)\s+(\w+ed|been|gone|done|seen|made|taken|written|eaten|read|known|spoken|kept)\b/i, rule: 'have/has + 过去分词', example: 'They have finished their homework.' },
+    { name: '现在进行时', re: /\b(am|is|are)\s+\w+ing\b/i, rule: 'be（am/is/are）+ 动词-ing', example: 'They are playing football now.' },
+    { name: '一般将来时', re: /\b(will|be going to|is going to|are going to|am going to)\b/i, rule: 'will + 动词原形 / be going to + 动词原形', example: 'I will call you tomorrow.' },
+    { name: '被动语态', re: /\b(am|is|are|was|were|be|been)\s+\w+(ed|en)\b/i, rule: 'be + 过去分词', example: 'The room is cleaned every day.' },
+    { name: '一般过去时', re: /\b(was|were|did)\b|\b(yesterday|last\s+(night|week|month|year))\b|\b\w+ed\b/i, rule: '动词过去式 / was/were / did', example: 'He watched TV last night.' },
+    { name: '情态动词', re: /\b(can|could|must|should|may|might|have to|has to)\b/i, rule: '情态动词 + 动词原形', example: 'You should drink more water.' },
+    { name: '比较级', re: /\b\w+er\s+than\b|\bmore\s+\w+\s+than\b/i, rule: '形容词比较级 + than', example: 'This book is easier than that one.' },
+    { name: '一般现在时', re: /\b(every day|every week|usually|often|always|sometimes|never)\b/i, rule: '主语 + 动词原形（第三人称单数加 s）', example: 'She goes to school every day.' }
+  ];
+  const VAGUE_POINTS = /^(语法|语法基础|语法点|本题语法点|英语语法|时态|综合|综合练习|待补充|unknown|other)$/i;
+  function cleanPointName(x) {
+    const s = String(x == null ? '' : x).trim();
+    if (!s || VAGUE_POINTS.test(s)) return '';
+    return s;
+  }
+  /* 从原题、正确选项和解析里推断真实考点，避免显示“语法基础” */
+  function inferGrammarPoint(m) {
+    const own = cleanPointName(m.topic) || cleanPointName(m.errType);
+    if (own) return own;
+    const opts = (m.opts || []).join(' ');
+    const correct = (m.opts && m.ans != null && m.opts[m.ans]) ? m.opts[m.ans] : '';
+    const text = [m.q, correct, opts, m.why].join(' ');
+    for (let i = 0; i < GRAMMAR_HINTS.length; i++) {
+      if (GRAMMAR_HINTS[i].re.test(text)) return GRAMMAR_HINTS[i].name;
+    }
+    return '本题语法点';
+  }
+  /* 本地结构检测：告诉用户句子是否用上了目标语法，以及卡在哪 */
+  function checkSelfSentence(m, text) {
+    const point = inferGrammarPoint(m || {});
+    const t = String(text || '').trim();
+    if (!t) return { point: point, matched: null, passed: false, notes: ['还没有写句子'], rule: '', example: '' };
+    const notes = [];
+    if (t.split(/\s+/).filter(Boolean).length < 3) notes.push('句子太短：至少要写出主语和谓语');
+    if (!/^[A-Z"'']/.test(t)) notes.push('句首字母没有大写');
+    if (!/[.!?]$/.test(t)) notes.push('句末缺少标点');
+    const h = GRAMMAR_HINTS.find((x) => x.name === point);
+    let matched = null;
+    if (h) {
+      matched = h.re.test(t);
+      notes.push(matched
+        ? '已检测到「' + point + '」结构：' + h.rule
+        : '没有检测到「' + point + '」结构，需要：' + h.rule + '（例：' + h.example + '）');
+    } else {
+      notes.push('考点没有自动识别，请对照参考句子判断是否用对了结构');
+    }
+    const formatIssues = notes.filter((x) => /太短|大写|标点/.test(x)).length;
+    return {
+      point: point, matched: matched, passed: matched === true && formatIssues === 0,
+      notes: notes, rule: h ? h.rule : '', example: h ? h.example : ''
+    };
+  }
+
   /* 变式复习：原题 → 同知识点新题 → 独立造句 */
   function altQuestion(m) {
-    const list = grammarIndex().filter((x) => x.topic === m.topic && qKey(x.q[0]) !== qKey(m.q));
+    const kp = cleanPointName(m.topic) || inferGrammarPoint(m);
+    const list = grammarIndex().filter((x) => x.topic === kp && qKey(x.q[0]) !== qKey(m.q));
     if (!list.length) return null;
     const fresh = list.filter((x) => isFresh('g:' + qKey(x.q[0])));
     return (fresh.length ? fresh : list)[0].q;
@@ -2637,9 +2711,18 @@
         }
       }
       if (m.kind === 'g' && (m.variant || 0) === 2) {
+        /* 造句题必须说清楚考哪个知识点，并带出原题，避免用户只看到“语法基础”无从下手 */
+        const kp = inferGrammarPoint(m);
+        const hint = GRAMMAR_HINTS.find((x) => x.name === kp);
+        const opts = m.opts || [];
+        const right = opts.length && m.ans != null ? opts[m.ans] : '';
+        const origin = m.q
+          ? '原题：' + m.q + (right ? '（正确答案：' + right + '）' : '')
+          : '';
         return Object.assign(base, {
-          mode: 'self', head: '用「' + (m.topic || '该知识点') + '」写一个英文句子',
-          sub: '先自己写一句，再对照参考句子和解析自评；写不出来也没关系，看完参考再练一遍',
+          mode: 'self',
+          head: '用「' + kp + '」写一个英文句子',
+          sub: (origin ? origin + '。' : '') + (hint ? '结构：' + hint.rule + '。' : '') + '写完点「检测我的句子」，系统会先判断有没有用上这个结构。',
           ref: mistakeCorrectSentence(m), isVariant: true
         });
       }
@@ -2777,7 +2860,8 @@
     const res = STUDY.mDone[i];
     const tags = '<div class="mk-tags">' +
       '<span class="mr-badge k-' + (m.kind || 'g') + '">' + mistakeKindName(m.kind) + '</span>' +
-      (m.topic ? '<span class="mr-tag">' + esc(m.topic) + '</span>' : '') +
+      '<span class="mr-tag">考点：' + esc(inferGrammarPoint(m)) + '</span>' +
+      (m.topic && m.topic !== inferGrammarPoint(m) ? '<span class="mr-tag">' + esc(m.topic) + '</span>' : '') +
       (m.errType ? '<span class="mr-tag">' + esc(m.errType) + '</span>' : '') +
       '<span class="mr-tag">' + (STUDY.intensiveKey ? '同类型变式' : (it.label || '原题复现')) + '</span></div>';
     const whyCls = 'q-why' + (res ? ' show ' + (res.ok ? 'ok' : 'no') : '');
@@ -2802,11 +2886,12 @@
         '<div class="q-item-title">' + esc(it.head) + '</div>' +
         '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' +
         '<textarea class="write-box" id="meself' + i + '" placeholder="用英文写一句话..."' + (res ? ' disabled' : '') + '>' + (res ? esc(res.chosen) : '') + '</textarea>' +
-        (res ? '' : '<div class="self-acts"><button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="0">还需要练</button>' +
-          '<button class="btn btn-soft btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="1">我写对了</button>' +
+        (res ? '' : '<div class="self-acts"><button class="btn btn-soft btn-sm" data-act="mk-check-self" data-i="' + i + '">检测我的句子</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="1">自评：用对结构</button>' +
+          '<button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="0">还需要练</button>' +
           '<button class="btn btn-ghost btn-sm" data-act="mk-giveup" data-i="' + i + '">不会写，看参考</button>' +
           (aiConfigured() ? '<button class="btn btn-ghost btn-sm" data-act="mk-ai-check" data-i="' + i + '">AI 批改</button>' : '') +
-          '</div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>') +
+          '</div><div class="hint" id="meselfchk' + i + '" style="margin-top:6px"></div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>') +
         '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
     } else {
       html = '<div class="q-item" id="mebox' + i + '">' + tags +
@@ -2858,6 +2943,24 @@
   }
 
   /* 造句 / 中译英：配置 AI 后可以审查学生写的英文 */
+  /* 本地检测造句：先给结构层面的明确结论，再由用户确认自评 */
+  function mkCheckSelf(i) {
+    const it = (STUDY.mItems || [])[i];
+    if (!it) return;
+    const ta = document.getElementById('meself' + i);
+    const text = ta ? String(ta.value || '').trim() : '';
+    if (!text) { toast('先写出你的句子'); return; }
+    const r = checkSelfSentence(it.m || {}, text);
+    if (!STUDY.selfChecked) STUDY.selfChecked = {};
+    STUDY.selfChecked[i] = r;
+    const box = document.getElementById('meselfchk' + i);
+    if (box) {
+      box.innerHTML = (r.passed ? '<b style="color:#0ca678">结构检测通过</b>' : '<b style="color:#e8590c">结构检测未完全通过</b>') +
+        '<br>' + r.notes.map((x) => esc(x)).join('<br>') +
+        '<br><span class="muted">这里只检测语法结构和基本格式，拼写与名词单复数请自己核对，或用「AI 批改」。</span>';
+    }
+  }
+
   async function aiCheckSelf(i, btn) {
     const it = (STUDY.mItems || [])[i];
     if (!it) return;
@@ -2874,10 +2977,10 @@
     if (box) box.textContent = 'AI 正在审查…';
     try {
       const sys = isSelf
-        ? '你是严格的英语老师。检查学生用指定知识点写的句子：1) 语法是否正确；2) 是否用到了该知识点；3) 给出中文点评和更好的写法。总字数不超过 150 字，直接给结论，不要客套。'
-        : '你是严格的英语老师。审查学生的中译英：1) 是否准确表达中文原意；2) 语法、时态、用词是否错误；3) 给出更自然的英文和中文原因。总字数不超过 150 字，直接给结论。';
+        ? '你是严格的英语老师。学生要用指定语法点造一个句子。请只做三件事：1) 判断句子语法是否正确；2) 判断是否用上了指定语法结构；3) 给出中文点评和更好的写法。只指出真实存在的错误，不要臆造错误（例如句子已有主语就不要说缺主语）。总字数不超过 150 字。'
+        : '你是严格的英语老师。审查学生的中译英：1) 是否准确表达中文原意；2) 语法、时态、用词是否错误；3) 给出更自然的英文和中文原因。只指出真实存在的错误，不要臆造。总字数不超过 150 字，直接给结论。';
       const user = isSelf
-        ? '知识点：' + (it.m && it.m.topic ? it.m.topic : '') + '；参考句子：' + ref + '；学生句子：' + answered
+        ? '语法点：' + inferGrammarPoint(it.m || {}) + (it.sub ? '；' + it.sub : '') + '；参考句子：' + ref + '；学生句子：' + answered
         : '中文原句：' + ((it.m && it.m.q) || it.head || '') + '；参考答案：' + ref + '；学生翻译：' + answered;
       const out = await aiChat([
         { role: 'system', content: sys },
@@ -2938,6 +3041,12 @@
     /* 若当前题还没判定（例如时间到自动交卷），先判当前这题，已答过的题不再重复计分 */
     if (!STUDY.mDone) STUDY.mDone = {};
     const cur = Math.min(Math.max(0, STUDY.mIndex || 0), (STUDY.mItems || []).length - 1);
+    const curIt = (STUDY.mItems || [])[cur];
+    if (curIt && curIt.mode === 'self' && !STUDY.mDone[cur]) {
+      const ta = document.getElementById('meself' + cur);
+      if (!ta || !String(ta.value || '').trim()) { STUDY.quizLocked = false; toast('先写出你的句子再提交'); return; }
+      if (!STUDY.selfOk || STUDY.selfOk[cur] == null) { STUDY.quizLocked = false; toast('请先点「检测我的句子」，再选择「用对结构」或「还需要练」'); return; }
+    }
     if (cur >= 0 && !STUDY.mDone[cur]) gradeMistakeItem(cur);
     let ok = 0;
     let answered = 0;
@@ -2978,7 +3087,7 @@
       const needMap = {};
       (STUDY.mItems || []).forEach((it) => {
         const m = S.mistakes && S.mistakes[it.key];
-        if (m && (m.wrongStreak || 0) >= 3 && !isMastered(m)) needMap[it.key] = m.topic || '该知识点';
+        if (m && (m.wrongStreak || 0) >= 3 && !isMastered(m)) needMap[it.key] = inferGrammarPoint(m);
       });
       const needKeys = Object.keys(needMap);
       if (needKeys.length) {
@@ -3487,7 +3596,7 @@
     renderSettings();
     toast('角色已更新为' + (role === 'admin' ? '管理员' : '普通成员'));
   }
-  /* 发布：备份代码并按当前版本号打 tag（版本号取自 APP_VERSION） */
+  /* 发布：备份代码并按当前工作版本打 tag；成功后版本号自动 +1 */
 
   /* ================= 设置 ================= */
   /* 配置区默认只读，点「配置」才展开输入框，保存后才生效，避免误改 */
@@ -3600,7 +3709,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${isAdmin() ? '<button class="btn btn-soft btn-sm" data-act="cfg-edit" data-cfg="repo">' + ((S.repo && S.repo.path) ? '修改配置' : '配置仓库') + '</button>' : '<span class="hint">仓库配置与发布仅管理员可用</span>'}
             ${(S.repo && S.repo.path) ? (isAdmin()
-              ? '<button class="btn btn-primary btn-sm" data-act="publish-run">发布并打 tag v' + APP_VERSION + '</button><button class="btn btn-ghost btn-sm" data-act="repo-backup">仅备份</button>'
+              ? '<button class="btn btn-primary btn-sm" data-act="publish-run">发布并打 tag v' + curVer() + '</button><button class="btn btn-ghost btn-sm" data-act="repo-backup">仅备份</button>'
               : '<span class="hint">仅管理员可发布</span>') : ''}
           </div>
           ${(S.repo && S.repo.lastPublish) ? '<p class="hint" style="margin-top:8px">上次发布：v' + esc(S.repo.lastPublish.version) + ' · ' + fmtCN(new Date(S.repo.lastPublish.at)) + '</p>' : ((S.repo && S.repo.lastBackupAt) ? '<p class="hint" style="margin-top:8px">上次备份：' + fmtCN(new Date(S.repo.lastBackupAt)) + '</p>' : '')}
@@ -3636,12 +3745,12 @@
         <p class="hint" id="aiEditStatus" style="margin-top:8px"></p>
       </div>
       <div class="card" style="max-width:760px;margin-top:18px">
-        <div class="card-head"><h3>版本切换</h3><span class="hint">当前 v${APP_VERSION}</span></div>
+        <div class="card-head"><h3>版本切换</h3><span class="hint">当前 v${curVer()}</span></div>
         <div class="settings-row">
           <div><h4>选择版本</h4><p>切换后页面重新加载，学习数据不会丢失</p></div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <select id="verSelect" class="ver-select">
-              <option value="">v${APP_VERSION}（当前）</option>
+              <option value="">v${curVer()}（当前）</option>
               ${APP_VERSIONS.map((v) => '<option value="' + esc(v.path) + '">v' + esc(v.version) + '</option>').join('')}
             </select>
             <button class="btn btn-soft btn-sm" data-act="ver-switch">切换</button>
@@ -5034,7 +5143,7 @@
   async function publishRun() {
     if (!isAdmin()) { toast('只有管理员账号可以上传代码'); return; }
     const st = document.getElementById('repoStatus');
-    const ver = APP_VERSION;
+    let ver = curVer();
     const cfg = S.repo || {};
     if (!cfg.path || !cfg.token) {
       toast('请先在上方配置仓库与 Token');
@@ -5042,18 +5151,31 @@
       renderSettings();
       return;
     }
-    if (!window.confirm('将把当前源码上传到 ' + cfg.path + ' 并创建 tag v' + ver + '。继续？')) return;
+    if (!window.confirm('将把当前源码上传到 ' + cfg.path + ' 并创建 tag v' + ver + '。\n发布成功后版本号才会变为 v' + bumpVer(ver) + '。继续？')) return;
     try {
       const ok = await backupCodeToRepo(st, true);
       if (!ok) return;
       if (st) st.textContent = '代码已上传，正在创建标签 v' + ver + '…';
-      await repoCreateTag(cfg.path, cfg.branch || 'main', cfg.token, 'v' + ver, '');
+      try {
+        await repoCreateTag(cfg.path, cfg.branch || 'main', cfg.token, 'v' + ver, '');
+      } catch (e) {
+        /* 该 tag 已存在（例如上次发布过）时，自动升一个补丁号再打 */
+        if (/已存在/.test(e.message)) {
+          ver = bumpVer(ver);
+          if (st) st.textContent = '标签已存在，改用 v' + ver + '…';
+          await repoCreateTag(cfg.path, cfg.branch || 'main', cfg.token, 'v' + ver, '');
+        } else throw e;
+      }
       S.repo = S.repo || {};
       S.repo.lastPublish = { version: ver, at: Date.now() };
+      S.meta = S.meta || {};
+      S.meta.lastReleased = ver;
+      S.meta.version = bumpVer(ver);
       save(true);
-      if (st) st.textContent = '完成：已上传代码并创建 tag v' + ver + '。';
-      toast('已上传代码并打 tag v' + ver);
+      if (st) st.textContent = '完成：已上传代码并创建 tag v' + ver + '。当前工作版本更新为 v' + S.meta.version + '。';
+      toast('已发布 v' + ver + '，版本号自动更新为 v' + S.meta.version);
       renderSettings();
+      updateShell();
     } catch (e) {
       if (st) st.textContent = '发布失败：' + e.message;
       toast('发布失败：' + e.message);
@@ -7439,8 +7561,12 @@
         else toast('这道题没有保存录音，去听力训练重做一次即可补上');
         break;
       }
+      case 'mk-check-self': mkCheckSelf(Number(t.dataset.i)); break;
       case 'mk-self': {
         const i = Number(t.dataset.i);
+        if (t.dataset.ok === '1' && STUDY.selfChecked && STUDY.selfChecked[i] && !STUDY.selfChecked[i].passed) {
+          if (!confirm('系统结构检测未通过：\n' + STUDY.selfChecked[i].notes.join('\n') + '\n\n仍要标记为「用对结构」吗？')) break;
+        }
         if (!STUDY.selfOk) STUDY.selfOk = {};
         STUDY.selfOk[i] = t.dataset.ok === '1';
         const box = document.getElementById('mebox' + i);
@@ -7612,7 +7738,7 @@
       case 'ver-switch': {
         const sel = document.getElementById('verSelect');
         const p = (sel ? sel.value : '') || t.dataset.path || '';
-        if (!p) { toast('当前已经是 v' + APP_VERSION); break; }
+        if (!p) { toast('当前已经是 v' + curVer()); break; }
         if (confirm('切换到该版本会重新加载页面。\n\n学习数据保存在本机，不会丢失；但旧版本可能无法识别新版本的数据字段。\n\n确定继续？')) location.href = p;
         break;
       }
