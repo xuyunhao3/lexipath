@@ -53,6 +53,8 @@
   /* 版本规则：日常改动不升版本号，所有改动都归在当前版本；
      只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
   const APP_VERSION = '1.0.2';
+  /* 构建标记：每次部署换一个，用于判断「打了 tag 之后代码是否又有改动」并刷新缓存 */
+  const BUILD_ID = '20261210c';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
     { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
@@ -71,7 +73,7 @@
       meta: { version: '', lastReleased: '' },
       ai: { baseUrl: 'https://api.siliconflow.cn/v1', apiKey: '', model: 'Qwen/Qwen2.5-7B-Instruct' },
       sync: { token: '', gistId: '', user: '', lastSyncAt: 0 },
-      repo: { path: '', branch: 'main', token: '', lastBackupAt: 0 },
+      repo: { path: '', branch: 'main', token: '', lastBackupAt: 0, taggedVersion: '', taggedBuild: '' },
       plan24: { goal: 'IELTS 7.0', months: 24, startDate: '', monthly: {} },
       updatedAt: 0
     };
@@ -98,6 +100,11 @@
         if (!st.plan24.startDate) st.plan24.startDate = todayStr();
         if (!st.plan24.monthly || typeof st.plan24.monthly !== 'object') st.plan24.monthly = {};
         if (!st.repo || typeof st.repo !== 'object') st.repo = { path: '', branch: 'main', token: '', lastBackupAt: 0 };
+        if (st.repo.taggedVersion == null) st.repo.taggedVersion = '';
+        if (st.repo.taggedBuild == null) st.repo.taggedBuild = '';
+        /* 旧流程会在打 tag 后自动把版本号提前写成下一版；没有 taggedVersion 的记录属于旧数据，
+           重置回代码版本，避免页面显示被提前抬高 */
+        if (!st.repo.taggedVersion && st.meta && st.meta.version) st.meta.version = '';
         if (!st.perf || typeof st.perf !== 'object') st.perf = {};
         if (!st.meta || typeof st.meta !== 'object') st.meta = { version: '', lastReleased: '' };
         if (!Array.isArray(st.writeLog)) st.writeLog = [];
@@ -3709,10 +3716,18 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             ${isAdmin() ? '<button class="btn btn-soft btn-sm" data-act="cfg-edit" data-cfg="repo">' + ((S.repo && S.repo.path) ? '修改配置' : '配置仓库') + '</button>' : '<span class="hint">仓库配置与发布仅管理员可用</span>'}
             ${(S.repo && S.repo.path) ? (isAdmin()
-              ? '<button class="btn btn-primary btn-sm" data-act="publish-run">发布并打 tag v' + curVer() + '</button><button class="btn btn-ghost btn-sm" data-act="repo-backup">仅备份</button>'
+              ? '<button class="btn btn-ghost btn-sm" data-act="repo-backup">仅更新代码</button>' +
+                '<button class="btn btn-primary btn-sm" data-act="publish-run"' + (S.repo.taggedVersion === curVer() ? ' disabled' : '') + '>打 tag v' + curVer() + '</button>' +
+                (S.repo.taggedVersion ? '<button class="btn btn-soft btn-sm" data-act="ver-bump"' + (S.repo.taggedVersion === curVer() && S.repo.taggedBuild !== BUILD_ID ? '' : ' disabled') + '>更新版本号</button>' : '')
               : '<span class="hint">仅管理员可发布</span>') : ''}
           </div>
-          ${(S.repo && S.repo.lastPublish) ? '<p class="hint" style="margin-top:8px">上次发布：v' + esc(S.repo.lastPublish.version) + ' · ' + fmtCN(new Date(S.repo.lastPublish.at)) + '</p>' : ((S.repo && S.repo.lastBackupAt) ? '<p class="hint" style="margin-top:8px">上次备份：' + fmtCN(new Date(S.repo.lastBackupAt)) + '</p>' : '')}
+          ${(S.repo && S.repo.path) ? '<p class="hint" style="margin-top:8px">' +
+            (S.repo.taggedVersion === curVer()
+              ? (S.repo.taggedBuild !== BUILD_ID
+                ? 'v' + esc(curVer()) + ' 已打 tag，且检测到 tag 之后代码有更新，可以点「更新版本号」。'
+                : 'v' + esc(curVer()) + ' 已打 tag，按钮已锁定；代码再次更新并部署后才能更新版本号。')
+              : '先点「仅更新代码」上传，再点「打 tag v' + esc(curVer()) + '」；打 tag 不会自动改版本号。') + '</p>' : ''}
+          ${(S.repo && S.repo.lastPublish) ? '<p class="hint" style="margin-top:8px">上次打 tag：v' + esc(S.repo.lastPublish.version) + ' · ' + fmtCN(new Date(S.repo.lastPublish.at)) + '</p>' : ((S.repo && S.repo.lastBackupAt) ? '<p class="hint" style="margin-top:8px">上次更新代码：' + fmtCN(new Date(S.repo.lastBackupAt)) + '</p>' : '')}
         `}
         <p class="hint" id="repoStatus" style="margin-top:8px"></p>
       </div>
@@ -5140,46 +5155,61 @@
       });
     } catch (e) { /* Release 失败不影响 tag 本身 */ }
   }
+  /* 打 tag：只创建 tag，不上传代码、不改版本号；同一版本打过一次后按钮锁定 */
   async function publishRun() {
-    if (!isAdmin()) { toast('只有管理员账号可以上传代码'); return; }
+    if (!isAdmin()) { toast('只有管理员账号可以发布'); return; }
     const st = document.getElementById('repoStatus');
-    let ver = curVer();
+    const ver = curVer();
     const cfg = S.repo || {};
+    if (S.repo && S.repo.taggedVersion === ver) { toast('v' + ver + ' 已经打过 tag，需先更新版本号'); return; }
     if (!cfg.path || !cfg.token) {
       toast('请先在上方配置仓库与 Token');
       CFG_EDIT.repo = true;
       renderSettings();
       return;
     }
-    if (!window.confirm('将把当前源码上传到 ' + cfg.path + ' 并创建 tag v' + ver + '。\n发布成功后版本号才会变为 v' + bumpVer(ver) + '。继续？')) return;
+    if (!window.confirm('只为当前代码创建 tag v' + ver + '，不会上传代码。\n如需同步源码，请先点「仅更新代码」。继续？')) return;
     try {
-      const ok = await backupCodeToRepo(st, true);
-      if (!ok) return;
-      if (st) st.textContent = '代码已上传，正在创建标签 v' + ver + '…';
+      if (st) st.textContent = '正在创建标签 v' + ver + '…';
+      let existed = false;
       try {
         await repoCreateTag(cfg.path, cfg.branch || 'main', cfg.token, 'v' + ver, '');
       } catch (e) {
-        /* 该 tag 已存在（例如上次发布过）时，自动升一个补丁号再打 */
-        if (/已存在/.test(e.message)) {
-          ver = bumpVer(ver);
-          if (st) st.textContent = '标签已存在，改用 v' + ver + '…';
-          await repoCreateTag(cfg.path, cfg.branch || 'main', cfg.token, 'v' + ver, '');
-        } else throw e;
+        /* 仓库里已有同名 tag：直接标记为已打，避免重复操作 */
+        if (!/已存在/.test(e.message)) throw e;
+        existed = true;
+        if (st) st.textContent = '仓库里已存在 tag v' + ver + '，已标记为已打 tag。';
       }
       S.repo = S.repo || {};
       S.repo.lastPublish = { version: ver, at: Date.now() };
-      S.meta = S.meta || {};
-      S.meta.lastReleased = ver;
-      S.meta.version = bumpVer(ver);
+      S.repo.taggedVersion = ver;
+      /* 已有 tag 但不知道对应哪次构建时，记为未知，允许在有新构建后更新版本号 */
+      S.repo.taggedBuild = existed ? '' : BUILD_ID;
       save(true);
-      if (st) st.textContent = '完成：已上传代码并创建 tag v' + ver + '。当前工作版本更新为 v' + S.meta.version + '。';
-      toast('已发布 v' + ver + '，版本号自动更新为 v' + S.meta.version);
+      if (st && !existed) st.textContent = '完成：已创建 tag v' + ver + '。版本号仍为 v' + curVer() + '。';
+      toast('已创建 tag v' + ver + '，版本号保持不变');
       renderSettings();
       updateShell();
     } catch (e) {
-      if (st) st.textContent = '发布失败：' + e.message;
-      toast('发布失败：' + e.message);
+      if (st) st.textContent = '打 tag 失败：' + e.message;
+      toast('打 tag 失败：' + e.message);
     }
+  }
+  /* 更新版本号：仅当当前版本已打 tag，且 tag 之后代码有新的构建 */
+  function verBump() {
+    if (!isAdmin()) { toast('只有管理员可以更新版本号'); return; }
+    const repo = S.repo || {};
+    const ver = curVer();
+    if (repo.taggedVersion !== ver) { toast('当前版本还没打 tag，不能更新版本号'); return; }
+    if (repo.taggedBuild === BUILD_ID) { toast('tag 之后代码没有新改动，暂不能更新版本号'); return; }
+    const next = bumpVer(ver);
+    S.meta = S.meta || {};
+    S.meta.lastReleased = ver;
+    S.meta.version = next;
+    save(true);
+    renderSettings();
+    updateShell();
+    toast('版本号已更新为 v' + next + '，现在可以为新版本打 tag');
   }
 
   /* ---------- 跨设备同步码（无需账号） ---------- */
@@ -7791,6 +7821,7 @@
       case 'gh-disconnect': syncDisconnect(); break;
       case 'repo-backup': backupCodeToRepo(); break;
       case 'publish-run': publishRun(); break;
+      case 'ver-bump': verBump(); break;
       case 'member-add': memberAdd(); break;
       case 'member-role': memberRole(t.dataset.id, t.dataset.role); break;
       case 'restore-open': showRestorePrompt(); break;
