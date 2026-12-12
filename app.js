@@ -54,7 +54,7 @@
      只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
   const APP_VERSION = '1.0.2';
   /* 构建标记：每次部署换一个，用于判断「打了 tag 之后代码是否又有改动」并刷新缓存 */
-  const BUILD_ID = '20261210f';
+  const BUILD_ID = '20261211a';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
     { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
@@ -515,6 +515,13 @@
     return '<div class="listen-speed"><span>播放速度</span><div class="seg small">' +
       [0.6, 0.8, 1, 1.2].map((r) => '<button data-act="listen-rate" data-v="' + r + '" class="' + (cur === r ? 'on' : '') + '">' + (r === 1 ? '1.0×' : r + '×') + '</button>').join('') +
       '</div><span class="hint">' + esc(listenRateHint()) + '</span></div>';
+  }
+  /* 错题强化里的倍速控制：与听力训练共用同一个播放速度 */
+  function mkRateHtml() {
+    const cur = listenRate();
+    return '<div class="seg small mk-rate">' +
+      [0.6, 0.8, 1, 1.2].map((r) => '<button data-act="mk-rate" data-v="' + r + '" class="' + (cur === r ? 'on' : '') + '">' + (r === 1 ? '1.0×' : r + '×') + '</button>').join('') +
+      '</div>';
   }
   function listenToolsHtml(i, hasZh) {
     return '<div class="listen-tools">' +
@@ -2944,7 +2951,7 @@
       html = '<div class="q-item" id="mebox' + i + '">' + tags +
         '<div class="q-item-title">' + esc(it.head) + '</div>' +
         (it.sub ? '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' : '') +
-        (it.listen ? '<div style="margin-bottom:8px"><button class="btn btn-soft btn-sm" data-act="mk-say" data-i="' + i + '">播放发音</button></div>' : '') +
+        (it.listen ? '<div style="margin-bottom:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn btn-soft btn-sm" data-act="mk-say" data-i="' + i + '">播放发音</button>' + mkRateHtml() + '</div>' : '') +
         '<div class="q-opts">' + it.options.map((o, j) => {
           const cls = res ? (o === it.ans ? ' ok' : (res.chosen === o ? ' no' : '')) : '';
           return '<label class="q-opt' + cls + '"><input type="radio" name="meq' + i + '" value="' + j + '"' + (res ? ' disabled' : '') + ' /><span>' + 'ABCD'[j] + '. ' + esc(o) + '</span></label>';
@@ -2953,6 +2960,7 @@
     } else if (it.mode === 'spell') {
       html = '<div class="q-item" id="mebox' + i + '">' + tags +
         '<div class="q-item-title">' + esc(it.head) + ' · ' + esc(it.w.ipa) + '</div>' +
+        '<div style="margin-bottom:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn btn-soft btn-sm" data-act="mk-say" data-i="' + i + '">播放单词</button>' + mkRateHtml() + '</div>' +
         '<input class="spell-input' + (res ? (res.ok ? ' good' : ' bad') : '') + '" id="mein' + i + '" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入英文单词" value="' + (res ? esc(res.chosen) : '') + '"' + (res ? ' disabled' : '') + ' />' +
         '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
     } else if (it.mode === 'self') {
@@ -7755,6 +7763,16 @@
       case 'mk-next': STUDY.mIndex = (STUDY.mIndex || 0) + 1; renderMistakePractice(); break;
       case 'mk-submit': submitMistakePractice(); break;
       case 'mk-again': startMistakePractice(); break;
+      case 'mk-rate': {
+        S.listenRate = Number(t.dataset.v) || 1;
+        save();
+        if (t.parentNode) {
+          Array.prototype.forEach.call(t.parentNode.querySelectorAll('button'), function (b) {
+            b.classList.toggle('on', Number(b.dataset.v) === S.listenRate);
+          });
+        }
+        break;
+      }
       case 'mk-say': {
         const it = (STUDY.mItems || [])[Number(t.dataset.i)];
         const text = (it && (it.audio || (it.m && it.m.audio) || (it.m && it.m.kind === 'l' ? listenAudioFor(it.m.q) : ''))) || '';
