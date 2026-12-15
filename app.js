@@ -52,9 +52,9 @@
   /* ================= 版本 ================= */
   /* 版本规则：日常改动不升版本号，所有改动都归在当前版本；
      只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
-  const APP_VERSION = '1.0.2';
+  const APP_VERSION = '1.0.1';
   /* 构建标记：每次部署换一个，用于判断「打了 tag 之后代码是否又有改动」并刷新缓存 */
-  const BUILD_ID = '20261211a';
+  const BUILD_ID = '20261215b';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
     { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
@@ -107,6 +107,13 @@
         if (!st.repo.taggedVersion && st.meta && st.meta.version) st.meta.version = '';
         if (!st.perf || typeof st.perf !== 'object') st.perf = {};
         if (!st.meta || typeof st.meta !== 'object') st.meta = { version: '', lastReleased: '' };
+        /* 版本回退：代码版本下调后（如撤销上一版），本机记录的版本号与已打 tag 不能高于代码版本，
+           否则页面会一直显示旧的高版本，且无法重新为当前版本打 tag */
+        if (st.meta.version && verNum(st.meta.version) > verNum(APP_VERSION)) st.meta.version = '';
+        if (st.repo.taggedVersion && verNum(st.repo.taggedVersion) > verNum(APP_VERSION)) {
+          st.repo.taggedVersion = '';
+          st.repo.taggedBuild = '';
+        }
         if (!Array.isArray(st.writeLog)) st.writeLog = [];
         if (!Array.isArray(st.speakLog)) st.speakLog = [];
         if (!st.metrics || typeof st.metrics !== 'object') st.metrics = {};
@@ -2281,10 +2288,10 @@
           (it.checks && it.checks.length ? '<ul class="g-points" style="margin-top:8px">' + it.checks.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') + '</div>' +
         '<textarea id="writeTrainBox" class="write-box" style="min-height:170px" placeholder="用英文完成这篇写作..."></textarea>' +
         '<div class="write-acts">' +
-          '<button class="btn btn-primary" data-act="write-ai">AI 批改</button>' +
-          '<button class="btn btn-soft" data-act="write-local">本地评分</button>' +
+          '<button class="btn btn-primary" data-act="write-ai">AI 批改并评分</button>' +
           '<button class="btn btn-ghost" data-act="write-close">关闭</button>' +
         '</div>' +
+        '<p class="hint" style="margin-top:8px">写作分数只由 AI 给出；未配置 AI 时无法计分，也不会记为完成。</p>' +
         '<div id="writeFeedback" class="write-feedback"></div>' +
       '</div>';
     document.body.appendChild(mask);
@@ -2309,34 +2316,18 @@
     if (t) t.done = true;
     save();
   }
-  function localWriteScore() {
-    const it = AI.writeItem || {};
-    const box = document.getElementById('writeTrainBox');
-    const text = box ? box.value.trim() : '';
-    const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
-    const lower = text.toLowerCase();
-    const keys = it.keys || [];
-    const hit = keys.filter((k) => lower.indexOf(String(k).toLowerCase()) !== -1).length;
-    const keyPct = keys.length ? Math.round((hit / keys.length) * 100) : 100;
-    const wordPct = Math.min(100, Math.round(words / (it.min || 60) * 100));
-    const sentences = text.split(/[.!?]+/).map((x) => x.trim()).filter((x) => x.length > 2);
-    const completePct = Math.min(100, Math.round(sentences.length / 3 * 100));
-    /* 常见语法问题：句子未大写、I 后跟 is、第三人称单数漏 s、句末无标点 */
-    const issues = [];
-    if (text && !/^[A-Z]/.test(text)) issues.push('开头没有大写');
-    if (/\bI\s+is\b/i.test(text)) issues.push('I 后面应接 am');
-    if (/\b(he|she|it)\s+(go|like|have|do)\b/i.test(text)) issues.push('第三人称单数动词要加 s');
-    if (text && !/[.!?]$/.test(text)) issues.push('结尾缺少句号');
-    if (words < (it.min || 60)) issues.push('字数未达标');
-    const grammarPct = Math.max(0, 100 - issues.length * 20);
-    const score = Math.round(wordPct * 0.3 + keyPct * 0.25 + completePct * 0.25 + grammarPct * 0.2);
-    recordWriting(it, text, score);
-    const fb = document.getElementById('writeFeedback');
-    if (fb) fb.innerHTML = '<div class="wf-card"><b>本地评分：' + score + ' 分</b>' +
-      '<p>字数完成 ' + wordPct + '%（' + words + ' / ' + (it.min || 60) + '） · 关键词覆盖 ' + keyPct + '% · 句子完整度 ' + completePct + '% · 语法检查 ' + grammarPct + '%</p>' +
-      (issues.length ? '<p class="hint">可以改进：' + esc(issues.join('；')) + '</p>' : '<p class="hint">本地检查未发现明显问题，建议交给 AI 做更细的批改。</p>') +
-      (it.checks && it.checks.length ? '<p class="hint">本题要求：' + esc(it.checks.join('；')) + '</p>' : '') +
-      '<p class="hint">本次写作已计入「写作」能力日常表现。</p></div>';
+  /* 从 AI 批改结果里解析百分制分数：优先 SCORE 行，其次雅思总分换算 */
+  function parseAiWriteScore(out) {
+    const s = String(out || '');
+    let m = s.match(/SCORE\s*[:：]\s*(\d{1,3})/i);
+    if (m) return Math.max(0, Math.min(100, Number(m[1])));
+    m = s.match(/(?:总分|总评|Score|得分)[^\d]{0,8}(\d+(?:\.\d+)?)/i);
+    if (m) {
+      const v = Number(m[1]);
+      if (v <= 9) return Math.round(v * 10);
+      return Math.max(0, Math.min(100, Math.round(v)));
+    }
+    return null;
   }
   async function aiWriteReview() {
     const box = document.getElementById('writeTrainBox');
@@ -2345,21 +2336,25 @@
     if (!text) { toast('请先写点内容'); return; }
     const fb = document.getElementById('writeFeedback');
     if (!aiConfigured()) {
-      if (fb) fb.innerHTML = '<div class="wf-card"><b>尚未配置 AI</b><p>请到「设置」填写豆包 API Key 与模型 ID，或先使用「本地评分」。</p></div>';
+      if (fb) fb.innerHTML = '<div class="wf-card"><b>尚未配置 AI</b><p>写作评分只使用 AI。请到「设置」填写豆包 API Key 与模型 ID 后再批改。</p></div>';
       return;
     }
     if (fb) fb.innerHTML = '<div class="wf-card">豆包正在批改…</div>';
     const messages = [
-      { role: 'system', content: '你是一位严格的英语写作老师，按雅思写作标准批改。请输出：1) 总分（满分 9，保留一位小数）；2) 四项分项（任务完成、连贯衔接、词汇资源、语法多样与准确）；3) 逐句错误（原句 → 修改 → 中文原因）；4) 一篇改写后的完整范文；5) 3 条中文改进建议。不要使用 Markdown 表格。' },
+      { role: 'system', content: '你是一位严格的英语写作老师，按雅思写作标准批改。请输出：1) 总分（满分 9，保留一位小数）；2) 四项分项（任务完成、连贯衔接、词汇资源、语法多样与准确）；3) 逐句错误（原句 → 修改 → 中文原因）；4) 一篇改写后的完整范文；5) 3 条中文改进建议。不要使用 Markdown 表格。最后必须单独一行输出：SCORE: 百分制整数分数（0-100），例如 SCORE: 72。' },
       { role: 'user', content: '题目：' + (it.prompt || '') + '\n要求至少 ' + (it.min || 60) + ' 词。\n\n我的作文：\n' + text }
     ];
     try {
       const out = await aiChat(messages);
-      const mm = String(out || '').match(/(?:总分|总评|Score)[^\d]{0,8}(\d+(?:\.\d+)?)/i);
-      const aiScore = mm ? Math.round(Number(mm[1]) * 10) : 60;
-      recordWriting(it, text, aiScore);
-      if (fb) fb.innerHTML = '<div class="wf-card"><b>AI 批改</b><p>' + esc(out).replace(/\n/g, '<br>') + '</p>' +
-        '<p class="hint">本次写作已计入「写作」能力日常表现。</p></div>';
+      const score = parseAiWriteScore(out);
+      if (score == null) {
+        if (fb) fb.innerHTML = '<div class="wf-card"><b>AI 批改</b><p>' + esc(out).replace(/\n/g, '<br>') + '</p>' +
+          '<p class="hint" style="color:#e03131">未能从批改结果里解析出分数，本次不计分；请再点一次「AI 批改并评分」。</p></div>';
+        return;
+      }
+      recordWriting(it, text, score);
+      if (fb) fb.innerHTML = '<div class="wf-card"><b>AI 评分：' + score + ' 分</b><p>' + esc(out).replace(/\n/g, '<br>') + '</p>' +
+        '<p class="hint">本次写作已按 AI 分数计入「写作」能力日常表现。</p></div>';
     } catch (e) {
       if (fb) fb.innerHTML = '<div class="wf-card"><b>批改失败</b><p>' + esc(aiErrText(e)) + '</p></div>';
     }
@@ -2825,7 +2820,7 @@
       return Object.assign(base, { mode: 'choice', head: '点击播放，选出你听到的单词', options: wordOptions(w), ans: w.word, why: w.word + ' — ' + w.cn, listen: true, w: w });
     }
     if (type === 'cloze' && clozeOf(w)) {
-      return Object.assign(base, { mode: 'choice', head: clozeOf(w), sub: '选择最合适的单词填空', options: wordOptions(w), ans: w.word, why: w.word + ' — ' + w.cn, w: w });
+      return Object.assign(base, { mode: 'choice', head: clozeOf(w), sub: '选择最合适的单词填空', options: clozeOptions(w), ans: w.word, why: w.word + ' — ' + w.cn, w: w });
     }
     return Object.assign(base, { mode: 'choice', head: w.word, sub: w.ipa + ' · 选择正确释义', options: cnOptions(w), ans: w.cn, why: w.word + ' — ' + w.cn, w: w });
   }
@@ -4476,11 +4471,41 @@
     return shuffle(out);
   }
 
+  /* 词条最核心的中文义项：去掉词性缩写与括号说明，只留第一个义项 */
+  function cueOf(w) {
+    const raw = String(w.cn || '')
+      .replace(/\b(?:n|v|vt|vi|adj|adv|a|ad|prep|conj|pron|num|art|aux|int|pl|abbr)\./gi, ' ')
+      .replace(/[（(][^）)]*[）)]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const parts = raw.split(/[；;、,，/]+/);
+    for (let i = 0; i < parts.length; i++) {
+      const s = parts[i].trim();
+      if (s) return s;
+    }
+    return '';
+  }
+
+  /* 例句挖空处直接带中文提示：同一个句子换个近义名词也通顺（My son / My sister likes reading.），
+     不给提示会出现多个正确答案；提示取该词第一个义项，保证只有一个选项成立 */
   function clozeOf(w) {
     const safe = w.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp('\\b' + safe + '\\b', 'i');
     if (!re.test(w.ex)) return null;
-    return w.ex.replace(re, '______');
+    const cue = cueOf(w);
+    return w.ex.replace(re, cue ? '______（' + cue + '）' : '______');
+  }
+
+  /* 例句填空的干扰项：同词性 + 中文义项不同，避免两个选项都能填 */
+  function clozeOptions(w) {
+    const cue = cueOf(w);
+    const usable = (x) => x.id !== w.id && x.word !== w.word && cueOf(x) && cueOf(x) !== cue;
+    const out = [w.word];
+    const add = (x) => { if (out.length < 4 && out.indexOf(x.word) === -1) out.push(x.word); };
+    shuffle(BY_LEVEL[w.level].filter((x) => usable(x) && x.pos === w.pos)).forEach(add);
+    if (out.length < 4) shuffle(BY_LEVEL[w.level].filter(usable)).forEach(add);
+    if (out.length < 4) shuffle(WORDS.filter(usable)).forEach(add);
+    return shuffle(out);
   }
 
   /* ================= 训练会话 ================= */
@@ -4638,7 +4663,7 @@
         <div class="q-sub">点击喇叭重听，选出你听到的单词</div>`;
       setTimeout(() => { if (SESS.active) speak(w.word); }, 260);
     } else if (type === 'cloze') {
-      options = wordOptions(w);
+      options = clozeOptions(w);
       answer = w.word;
       const sentence = esc(clozeOf(w)).replace('______', '<b>______</b>');
       head = `<div class="q-sentence">${sentence}</div>
@@ -7994,7 +8019,6 @@
       case 'write-open': openWriteTrain(); break;
       case 'write-close': closeWriteTrain(); break;
       case 'write-ai': aiWriteReview(); break;
-      case 'write-local': localWriteScore(); break;
       case 'word': openWord(t.dataset.id); break;
       case 'close-word': closeWord(); break;
       case 'say-word': { const w = BY_ID[t.dataset.id]; if (w) speak(w.word); break; }
