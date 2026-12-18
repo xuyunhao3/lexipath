@@ -54,7 +54,7 @@
      只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
   const APP_VERSION = '1.0.1';
   /* 构建标记：每次部署换一个，用于判断「打了 tag 之后代码是否又有改动」并刷新缓存 */
-  const BUILD_ID = '20261215b';
+  const BUILD_ID = '20261215d';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
     { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
@@ -387,25 +387,36 @@
       if (speakStartTimer) { clearTimeout(speakStartTimer); speakStartTimer = null; }
       try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ }
       if (lastAudio) { try { lastAudio.pause(); } catch (e) { /* ignore */ } }
-      const a = new Audio('https://dict.youdao.com/dictvoice?type=2&audio=' + encodeURIComponent(word));
-      lastAudio = a;
-      let settled = false;
+      const enc = encodeURIComponent(word);
+      /* 英音、美音两条在线音源依次尝试，都不行再退回系统语音，尽量不吞词首辅音 */
+      const srcs = [
+        'https://dict.youdao.com/dictvoice?type=2&audio=' + enc,
+        'https://dict.youdao.com/dictvoice?type=1&audio=' + enc
+      ];
+      let idx = 0;
+      let doneCalled = false;
       const finish = function () {
-        if (settled) return;
-        settled = true;
+        if (doneCalled) return;
+        doneCalled = true;
         if (typeof done === 'function') done();
       };
-      const fallback = function () {
-        if (settled) return;
-        settled = true;
-        ttsSpeak(word, rate, done);
+      const next = function () {
+        if (idx >= srcs.length) { ttsSpeak(word, rate, done); return; }
+        const a = new Audio(srcs[idx++]);
+        a.preload = 'auto';
+        lastAudio = a;
+        let moved = false;
+        a.onended = finish;
+        a.onerror = function () { if (!moved) next(); };
+        try { a.playbackRate = Math.max(0.6, Math.min(1.3, Number(rate) || 1)); } catch (e) { /* ignore */ }
+        const p = a.play();
+        if (p && p.catch) p.catch(function () { if (!moved) next(); });
+        setTimeout(function () {
+          if (moved || doneCalled) return;
+          if (a.paused || a.currentTime === 0) { moved = true; next(); }
+        }, 1800);
       };
-      a.onended = finish;
-      a.onerror = fallback;
-      try { a.playbackRate = Math.max(0.6, Math.min(1.3, Number(rate) || 1)); } catch (e) { /* ignore */ }
-      const p = a.play();
-      if (p && p.catch) p.catch(fallback);
-      setTimeout(function () { if (!settled && (a.paused || a.currentTime === 0)) fallback(); }, 2500);
+      next();
     } catch (e) {
       ttsSpeak(word, rate, done);
     }
@@ -454,12 +465,16 @@
       };
       u.onerror = function () { if (!started) speakFallback(t, done); };
       speechSynthesis.cancel();
-      /* 取消后立刻 speak 会截掉词首辅音（如 smile 的 /s/），留一点缓冲再开始 */
+      /* 取消后立刻 speak 会截掉词首辅音（如 smile 的 /s/）；部分浏览器 cancel 后会停在暂停态，先 resume 再留缓冲 */
+      try { if (speechSynthesis.paused) speechSynthesis.resume(); } catch (e) { /* ignore */ }
       if (speakStartTimer) clearTimeout(speakStartTimer);
       speakStartTimer = setTimeout(function () {
         speakStartTimer = null;
-        try { speechSynthesis.speak(u); } catch (e) { speakFallback(t, done); }
-      }, 110);
+        try {
+          if (speechSynthesis.paused) speechSynthesis.resume();
+          speechSynthesis.speak(u);
+        } catch (e) { speakFallback(t, done); }
+      }, 170);
       /* 仅当 3 秒内既没开始也没结束时才判定为静默失败，避免读到一半被在线发音打断造成重复 */
       speakTimer = setTimeout(function () {
         speakTimer = null;
@@ -2742,31 +2757,6 @@
     }
     return '本题语法点';
   }
-  /* 本地结构检测：告诉用户句子是否用上了目标语法，以及卡在哪 */
-  function checkSelfSentence(m, text) {
-    const point = inferGrammarPoint(m || {});
-    const t = String(text || '').trim();
-    if (!t) return { point: point, matched: null, passed: false, notes: ['还没有写句子'], rule: '', example: '' };
-    const notes = [];
-    if (t.split(/\s+/).filter(Boolean).length < 3) notes.push('句子太短：至少要写出主语和谓语');
-    if (!/^[A-Z"'']/.test(t)) notes.push('句首字母没有大写');
-    if (!/[.!?]$/.test(t)) notes.push('句末缺少标点');
-    const h = GRAMMAR_HINTS.find((x) => x.name === point);
-    let matched = null;
-    if (h) {
-      matched = h.re.test(normEn(t));
-      notes.push(matched
-        ? '已检测到「' + point + '」结构：' + h.rule
-        : '没有检测到「' + point + '」结构，需要：' + h.rule + '（例：' + h.example + '）');
-    } else {
-      notes.push('考点没有自动识别，请对照参考句子判断是否用对了结构');
-    }
-    const formatIssues = notes.filter((x) => /太短|大写|标点/.test(x)).length;
-    return {
-      point: point, matched: matched, passed: matched === true && formatIssues === 0,
-      notes: notes, rule: h ? h.rule : '', example: h ? h.example : ''
-    };
-  }
 
   /* 变式复习：原题 → 同知识点新题 → 独立造句 */
   function altQuestion(m) {
@@ -2798,7 +2788,7 @@
         return Object.assign(base, {
           mode: 'self',
           head: '用「' + kp + '」写一个英文句子',
-          sub: (origin ? origin + '。' : '') + (hint ? '结构：' + hint.rule + '。' : '') + '写完点「检测我的句子」，系统会先判断有没有用上这个结构。',
+          sub: (origin ? origin + '。' : '') + (hint ? '结构：' + hint.rule + '。' : '') + '写完点「AI 批改」，由 AI 判定语法与结构是否通过。',
           ref: mistakeCorrectSentence(m), isVariant: true
         });
       }
@@ -2963,12 +2953,12 @@
         '<div class="q-item-title">' + esc(it.head) + '</div>' +
         '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' +
         '<textarea class="write-box" id="meself' + i + '" placeholder="用英文写一句话..."' + (res ? ' disabled' : '') + '>' + (res ? esc(res.chosen) : '') + '</textarea>' +
-        (res ? '' : '<div class="self-acts"><button class="btn btn-soft btn-sm" data-act="mk-check-self" data-i="' + i + '">检测我的句子</button>' +
-          '<button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="1">自评：用对结构</button>' +
-          '<button class="btn btn-ghost btn-sm" data-act="mk-self" data-i="' + i + '" data-ok="0">还需要练</button>' +
+        (res ? '' : '<div class="self-acts">' +
+          (aiConfigured()
+            ? '<button class="btn btn-primary btn-sm" data-act="mk-ai-check" data-i="' + i + '">AI 批改</button>'
+            : '<span class="hint">未配置 AI，无法判定是否通过；请到设置填写 AI 接口</span>') +
           '<button class="btn btn-ghost btn-sm" data-act="mk-giveup" data-i="' + i + '">不会写，看参考</button>' +
-          (aiConfigured() ? '<button class="btn btn-ghost btn-sm" data-act="mk-ai-check" data-i="' + i + '">AI 批改</button>' : '') +
-          '</div><div class="hint" id="meselfchk' + i + '" style="margin-top:6px"></div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>') +
+          '</div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>') +
         '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
     } else {
       html = '<div class="q-item" id="mebox' + i + '">' + tags +
@@ -3020,24 +3010,6 @@
   }
 
   /* 造句 / 中译英：配置 AI 后可以审查学生写的英文 */
-  /* 本地检测造句：先给结构层面的明确结论，再由用户确认自评 */
-  function mkCheckSelf(i) {
-    const it = (STUDY.mItems || [])[i];
-    if (!it) return;
-    const ta = document.getElementById('meself' + i);
-    const text = ta ? String(ta.value || '').trim() : '';
-    if (!text) { toast('先写出你的句子'); return; }
-    const r = checkSelfSentence(it.m || {}, text);
-    if (!STUDY.selfChecked) STUDY.selfChecked = {};
-    STUDY.selfChecked[i] = r;
-    const box = document.getElementById('meselfchk' + i);
-    if (box) {
-      box.innerHTML = (r.passed ? '<b style="color:#0ca678">结构检测通过</b>' : '<b style="color:#e8590c">结构检测未完全通过</b>') +
-        '<br>' + r.notes.map((x) => esc(x)).join('<br>') +
-        '<br><span class="muted">这里只检测语法结构和基本格式，拼写与名词单复数请自己核对，或用「AI 批改」。</span>';
-    }
-  }
-
   async function aiCheckSelf(i, btn) {
     const it = (STUDY.mItems || [])[i];
     if (!it) return;
@@ -3050,11 +3022,11 @@
     if (!answered) { toast(isSelf ? '先写出你的句子，再让 AI 批改' : '先写出你的翻译，再让 AI 审查'); return; }
     const ref = mistakeCorrectSentence(it.m || {}) || it.ref || '';
     const box = document.getElementById('meai' + i);
-    if (btn) { btn.disabled = true; btn.textContent = '审查中…'; }
-    if (box) box.textContent = 'AI 正在审查…';
+    if (btn) { btn.disabled = true; btn.textContent = '批改中…'; }
+    if (box) box.textContent = 'AI 正在批改…';
     try {
       const sys = isSelf
-        ? '你是严格的英语老师。学生要用指定语法点造一个句子。请只做三件事：1) 判断句子语法是否正确；2) 判断是否用上了指定语法结构；3) 给出中文点评和更好的写法。只指出真实存在的错误，不要臆造错误（例如句子已有主语就不要说缺主语）。总字数不超过 150 字。'
+        ? '你是严格的英语老师。学生要用指定语法点造一个句子。请只做三件事：1) 判断句子语法是否正确；2) 判断是否用上了指定语法结构；3) 给出中文点评和更好的写法。只指出真实存在的错误，不要臆造错误（例如句子已有主语就不要说缺主语）。总字数不超过 150 字。最后必须另起一行只输出评分结论：RESULT: PASS 或 RESULT: FAIL（语法正确且用上指定结构才 PASS）。'
         : '你是严格的英语老师。审查学生的中译英：1) 是否准确表达中文原意；2) 语法、时态、用词是否错误；3) 给出更自然的英文和中文原因。只指出真实存在的错误，不要臆造。总字数不超过 150 字，直接给结论。';
       const user = isSelf
         ? '语法点：' + inferGrammarPoint(it.m || {}) + (it.sub ? '；' + it.sub : '') + '；参考句子：' + ref + '；学生句子：' + answered
@@ -3063,7 +3035,32 @@
         { role: 'system', content: sys },
         { role: 'user', content: user }
       ]);
-      if (box) box.textContent = String(out || '').trim().slice(0, 500);
+      const raw = String(out || '').trim();
+      if (isSelf) {
+        /* 造句题只认 AI 结论：解析 RESULT 行，写入本机判定，提交时据此记录通过与否 */
+        const hit = raw.match(/RESULT\s*[:：]\s*(PASS|FAIL|通过|不通过|正确|错误)/i);
+        if (!hit) {
+          if (box) box.textContent = 'AI 没有给出明确结论，请再批改一次。原文：' + raw.slice(0, 300);
+          if (btn) { btn.disabled = false; btn.textContent = 'AI 批改'; }
+          return;
+        }
+        const pass = /PASS|通过|正确/i.test(hit[1]);
+        if (!STUDY.selfOk) STUDY.selfOk = {};
+        STUDY.selfOk[i] = pass;
+        if (box) {
+          /* 去掉 RESULT 行与「评分结论：」这类残留标签，只留干净的中文点评 */
+          const clean = raw
+            .replace(/\bRESULT\s*[:：][^\n]*/gi, '')
+            .replace(/(评分结论|最终结论|判定结果|结论)\s*[:：]\s*/g, '')
+            .replace(/[ \t]+$/gm, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+          box.innerHTML = '<b style="color:' + (pass ? '#0ca678' : '#e8590c') + '">AI 判定：' + (pass ? '通过' : '不通过') + '</b><br>' + esc(clean);
+        }
+        if (btn) { btn.disabled = false; btn.textContent = '重新批改'; }
+        return;
+      }
+      if (box) box.textContent = raw.slice(0, 500);
     } catch (e) {
       if (box) box.textContent = '审查失败：' + aiErrText(e);
     }
@@ -3122,7 +3119,7 @@
     if (curIt && curIt.mode === 'self' && !STUDY.mDone[cur]) {
       const ta = document.getElementById('meself' + cur);
       if (!ta || !String(ta.value || '').trim()) { STUDY.quizLocked = false; toast('先写出你的句子再提交'); return; }
-      if (!STUDY.selfOk || STUDY.selfOk[cur] == null) { STUDY.quizLocked = false; toast('请先点「检测我的句子」，再选择「用对结构」或「还需要练」'); return; }
+      if (!STUDY.selfOk || STUDY.selfOk[cur] == null) { STUDY.quizLocked = false; toast('请先点「AI 批改」，由 AI 判定是否通过'); return; }
     }
     if (cur >= 0 && !STUDY.mDone[cur]) gradeMistakeItem(cur);
     let ok = 0;
@@ -5677,7 +5674,7 @@
         <p>${esc(meta.goal || '')} · 今天约 45 分钟（主线 18 + 词汇 8 + 听力 8 + 巩固 11 + 写作输出），可拆成几段完成</p>
         <div class="hero-actions">
           <button class="btn btn-primary btn-lg" data-act="next-block">继续今日学习</button>
-          <button class="btn btn-ghost-light" data-act="busy-mode">今天很忙（30 分钟版）</button>
+          <button class="btn btn-ghost-light" data-act="busy-mode">${(S.plan && S.plan.busy) ? '恢复完整计划（45 分钟）' : '今天很忙（30 分钟版）'}</button>
         </div>
       </div><div class="ring-wrap">${courseRing(pct)}</div></div>`;
 
@@ -7706,7 +7703,8 @@
       case 'sess-prev': sessPrev(); break;
       case 'sess-next': sessNext(); break;
       case 'next-block': startNextBlock(); break;
-      case 'busy-mode': openSession(dueWords().length ? 'review' : 'daily'); break;
+      /* 课程页的「今天很忙」只切换成 30 分钟计划，不再直接开始训练 */
+      case 'busy-mode': toggleBusy(); switchView('dashboard'); break;
       case 'month-test': openMonthTest(); break;
       case 'study': openStudy(Number(t.dataset.day), t.dataset.block); break;
       case 'close-study': closeStudy(); break;
@@ -7771,6 +7769,7 @@
         if (cur && cur.mode === 'self') {
           const ta = document.getElementById('meself' + (STUDY.mIndex || 0));
           if (!ta || !ta.value.trim()) { toast('先写出你的句子；不会写可以点「不会写，看参考」'); break; }
+          if (!STUDY.selfOk || STUDY.selfOk[STUDY.mIndex || 0] == null) { toast('请先点「AI 批改」，由 AI 判定是否通过'); break; }
         }
         gradeMistakeItem(STUDY.mIndex || 0);
         renderMistakePractice();
@@ -7804,18 +7803,6 @@
         if (text) playListen(text, -1, false);
         else if (it && it.w) playListen(it.w.word, -1, false);
         else toast('这道题没有保存录音，去听力训练重做一次即可补上');
-        break;
-      }
-      case 'mk-check-self': mkCheckSelf(Number(t.dataset.i)); break;
-      case 'mk-self': {
-        const i = Number(t.dataset.i);
-        if (t.dataset.ok === '1' && STUDY.selfChecked && STUDY.selfChecked[i] && !STUDY.selfChecked[i].passed) {
-          if (!confirm('系统结构检测未通过：\n' + STUDY.selfChecked[i].notes.join('\n') + '\n\n仍要标记为「用对结构」吗？')) break;
-        }
-        if (!STUDY.selfOk) STUDY.selfOk = {};
-        STUDY.selfOk[i] = t.dataset.ok === '1';
-        const box = document.getElementById('mebox' + i);
-        if (box) box.querySelectorAll('.self-acts button').forEach((b) => b.classList.toggle('on', b === t));
         break;
       }
       case 'skill-drill': openSkillDrill(t.dataset.skill); break;
