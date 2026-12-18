@@ -14,7 +14,10 @@
     C2: { name: '精通', en: 'Proficient', desc: '接近母语水平，能精确理解与表达复杂细微的意义。' }
   };
   const INTERVALS = [0, 1, 2, 4, 7, 15, 30, 60];
+  /* 3 秒内答对＝特别熟：直接移出复习卡片，不再安排复习 */
+  const RETIRE_MS = 3000;
   const DAY = 86400000;
+  const MIN = 60000;
   const KEY = 'lexipath.state.v1';
   const SPEAK_SVG = '<svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
 
@@ -54,7 +57,7 @@
      只有在「代码备份」里点发布并成功打 tag 后，版本号才 +1（记录在本机数据里）。 */
   const APP_VERSION = '1.0.1';
   /* 构建标记：每次部署换一个，用于判断「打了 tag 之后代码是否又有改动」并刷新缓存 */
-  const BUILD_ID = '20261215d';
+  const BUILD_ID = '20261218e';
   /* 历史版本快照：设置页只展示版本号下拉框，变更内容看 README / 代码仓 */
   const APP_VERSIONS = [
     { version: '1.0.1', path: '/versions/v1.0.1/index.html' },
@@ -114,6 +117,13 @@
           st.repo.taggedVersion = '';
           st.repo.taggedBuild = '';
         }
+        if (!st.words || typeof st.words !== 'object') st.words = {};
+        /* 记忆系统 V2：首次加载迁移一次，迁移前保留原始备份（只备份一次，避免覆盖） */
+        if (!st.wordsVer) {
+          try { if (!localStorage.getItem(KEY + '.backup.v2')) localStorage.setItem(KEY + '.backup.v2', raw); } catch (e) { /* ignore */ }
+          migrateWordsV2(st);
+          st.wordsVer = 2;
+        }
         if (!Array.isArray(st.writeLog)) st.writeLog = [];
         if (!Array.isArray(st.speakLog)) st.speakLog = [];
         if (!st.metrics || typeof st.metrics !== 'object') st.metrics = {};
@@ -146,6 +156,12 @@
   }
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function dateStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  /* 毫秒时间戳 → 短日期，0/空返回「—」 */
+  function fmtDate(ms) {
+    if (!ms) return '—';
+    const d = new Date(ms);
+    return (d.getMonth() + 1) + '/' + d.getDate();
+  }
   function todayStr() { return dateStr(new Date()); }
   function fmtCN(d) { return d.getFullYear() + ' 年 ' + (d.getMonth() + 1) + ' 月 ' + d.getDate() + ' 日'; }
   function parseDate(s) { const p = String(s || todayStr()).split('-'); return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2])); }
@@ -173,20 +189,233 @@
     return S.days[k];
   }
   function ensureRec(w) {
-    if (!S.words[w.id]) S.words[w.id] = { box: 0, due: 0, seen: 0, correct: 0, wrong: 0, last: 0, first: Date.now() };
+    if (!S.words[w.id]) {
+      S.words[w.id] = {
+        box: 0, due: 0, seen: 0, correct: 0, wrong: 0, last: 0, first: Date.now(),
+        state: 'learning', masteryLevel: 1, difficulty: 5, stability: 1, retrievability: 1,
+        totalReviews: 0, independentRecallCount: 0, consecutiveCorrect: 0, lapses: 0,
+        assistedCount: 0, fastRecallCount: 0, isFastMastered: false, masteredAt: 0, retired: 0,
+        firstLearnedAt: Date.now(), lastReviewedAt: 0, nextReviewAt: 0,
+        variantValidation: {}, reviewHistory: [], dayKey: '', dayCount: 0,
+        familiarity: '', l4Step: 0, hardWord: false
+      };
+    }
     return S.words[w.id];
   }
 
+  /* ================= 记忆系统 V2：迁移 ================= */
+  /* 旧记录只有 box/due/seen/correct/wrong/last/first/retired；这里一次性映射为
+     三态（learning / review / relearning）+ L1–L4，并保留全部旧字段以便回滚 */
+  function migrateWordsV2(st) {
+    const now = Date.now();
+    const map = st.words || {};
+    Object.keys(map).forEach((id) => {
+      const r = map[id];
+      if (!r || typeof r !== 'object') { delete map[id]; return; }
+      const seen = r.seen || 0;
+      const wrong = r.wrong || 0;
+      let state = 'learning';
+      let level = 1;
+      if (r.retired) { state = 'review'; level = 4; }
+      else if (wrong >= 3 && seen > 0) { state = 'relearning'; level = 1; }
+      else if ((r.box || 0) >= 5) { state = 'review'; level = 3; }
+      else if (seen > 0) { state = 'learning'; level = (r.box || 0) >= 3 ? 2 : 1; }
+      r.state = r.state || state;
+      r.masteryLevel = r.masteryLevel || level;
+      r.difficulty = r.difficulty || 5;
+      r.stability = r.stability || Math.max(1, r.box || 0);
+      r.retrievability = r.retrievability == null ? 1 : r.retrievability;
+      r.totalReviews = r.totalReviews == null ? seen : r.totalReviews;
+      r.independentRecallCount = r.independentRecallCount == null ? (r.correct || 0) : r.independentRecallCount;
+      r.consecutiveCorrect = r.consecutiveCorrect || 0;
+      r.lapses = r.lapses == null ? wrong : r.lapses;
+      r.assistedCount = r.assistedCount || 0;
+      r.fastRecallCount = r.fastRecallCount || 0;
+      r.isFastMastered = !!(r.isFastMastered || r.retired);
+      r.masteredAt = r.masteredAt || (r.retired ? r.retired : 0);
+      r.firstLearnedAt = r.firstLearnedAt || r.first || now;
+      r.lastReviewedAt = r.lastReviewedAt || r.last || 0;
+      if (!r.nextReviewAt) r.nextReviewAt = r.isFastMastered ? now + 60 * DAY : (r.due || 0);
+      r.variantValidation = r.variantValidation || {};
+      if (!Array.isArray(r.reviewHistory)) r.reviewHistory = [];
+      r.dayKey = r.dayKey || '';
+      r.dayCount = r.dayCount || 0;
+      r.familiarity = r.familiarity || '';
+      r.l4Step = r.l4Step || 0;
+      r.hardWord = !!r.hardWord;
+    });
+  }
+
+  /* ================= 记忆系统 V2：调度器 ================= */
+  /* 所有复习排期都走这里；未来接入 FSRS 只需替换本函数 */
+  const L4_STEPS = [60, 120, 240, 480];
+  const L4_FIRST_DAYS = 60;
+  const DAILY_RELEARN_MAX = 3;
+
+  function masteryName(l) { return ({ 1: 'L1 初学', 2: 'L2 熟悉', 3: 'L3 熟练', 4: 'L4 精通' })[l] || 'L1 初学'; }
+  function stateName(s) { return ({ learning: '新词学习', review: '长期复习', relearning: '遗忘重学' })[s] || '新词学习'; }
+
+  function pushHistory(rec, before, ctx) {
+    rec.reviewHistory = rec.reviewHistory || [];
+    rec.reviewHistory.push({
+      at: Date.now(),
+      stateBefore: before.state, levelBefore: before.level,
+      rating: ctx.rating, assisted: !!ctx.assisted, hintUsed: !!ctx.hintUsed,
+      recallMs: ctx.recallMs == null ? null : Math.round(ctx.recallMs),
+      totalMs: ctx.totalMs == null ? null : Math.round(ctx.totalMs),
+      fast: !!ctx.fast, maintenance: !!ctx.maintenance,
+      stateAfter: rec.state, levelAfter: rec.masteryLevel,
+      nextReviewAt: rec.nextReviewAt
+    });
+    if (rec.reviewHistory.length > 30) rec.reviewHistory = rec.reviewHistory.slice(-30);
+  }
+
+  function scheduleWord(rec, rating, ctx) {
+    ctx = ctx || {};
+    const now = Date.now();
+    const before = { state: rec.state || 'learning', level: rec.masteryLevel || 1 };
+    const dk = todayStr();
+    if (rec.dayKey !== dk) { rec.dayKey = dk; rec.dayCount = 0; }
+    rec.dayCount = (rec.dayCount || 0) + 1;
+    rec.totalReviews = (rec.totalReviews || 0) + 1;
+    rec.lastReviewedAt = now;
+    if (ctx.assisted) rec.assistedCount = (rec.assistedCount || 0) + 1;
+    if (rating === 'again') rec.wrong = (rec.wrong || 0) + 1;
+    /* 3 秒规则：独立、未看释义、≤3 秒且答对 */
+    const fast = rating === 'good' && !!ctx.fast && !ctx.assisted;
+
+    if (ctx.maintenance) {
+      /* L4 熟词抽查：保持低频，只看表现调整下一次间隔 */
+      const step = rec.l4Step || 1;
+      if (rating === 'again') {
+        rec.isFastMastered = false; rec.retired = 0; rec.masteredAt = 0;
+        rec.masteryLevel = 1; rec.state = 'relearning'; rec.l4Step = 0;
+        rec.lapses = (rec.lapses || 0) + 1; rec.consecutiveCorrect = 0;
+        rec.nextReviewAt = now + 10 * MIN;
+      } else if (fast) {
+        rec.masteryLevel = 4; rec.isFastMastered = true;
+        rec.consecutiveCorrect = (rec.consecutiveCorrect || 0) + 1;
+        rec.fastRecallCount = (rec.fastRecallCount || 0) + 1;
+        rec.independentRecallCount = (rec.independentRecallCount || 0) + 1;
+        rec.correct = (rec.correct || 0) + 1;
+        rec.l4Step = Math.min(L4_STEPS.length, step + 1);
+        rec.nextReviewAt = now + L4_STEPS[Math.min(step, L4_STEPS.length - 1)] * DAY;
+      } else {
+        rec.masteryLevel = 4; rec.isFastMastered = true;
+        rec.consecutiveCorrect = 0;
+        rec.l4Step = Math.max(1, step - 1);
+        rec.nextReviewAt = now + L4_STEPS[Math.max(0, rec.l4Step - 1)] * DAY;
+      }
+    } else if (fast) {
+      /* 直接判定 L4 精通，退出每日队列 */
+      rec.masteryLevel = 4; rec.isFastMastered = true; rec.masteredAt = now;
+      rec.state = 'review'; rec.retired = now; rec.box = 8;
+      rec.correct = (rec.correct || 0) + 1;
+      rec.consecutiveCorrect = (rec.consecutiveCorrect || 0) + 1;
+      rec.independentRecallCount = (rec.independentRecallCount || 0) + 1;
+      rec.fastRecallCount = (rec.fastRecallCount || 0) + 1;
+      rec.l4Step = 1;
+      rec.stability = Math.max(rec.stability || 1, L4_FIRST_DAYS);
+      rec.nextReviewAt = now + L4_FIRST_DAYS * DAY;
+    } else if (rating === 'again') {
+      rec.lapses = (rec.lapses || 0) + 1;
+      rec.consecutiveCorrect = 0;
+      rec.isFastMastered = false; rec.masteredAt = 0; rec.retired = 0; rec.l4Step = 0;
+      rec.masteryLevel = 1; rec.state = 'relearning'; rec.box = 0;
+      rec.stability = 1;
+      rec.nextReviewAt = now + 10 * MIN;
+      /* 当日重学超过上限：当天不再重复，进重点难词 */
+      if (rec.dayCount > DAILY_RELEARN_MAX) {
+        rec.nextReviewAt = now + DAY;
+        rec.hardWord = true;
+      }
+    } else if (rating === 'hard') {
+      rec.consecutiveCorrect = 0;
+      const st = rec.state || 'learning';
+      if (st === 'learning' || st === 'relearning') rec.nextReviewAt = now + 30 * MIN;
+      else {
+        const gap = Math.max(30 * MIN, (rec.nextReviewAt || now) - now);
+        rec.nextReviewAt = now + Math.max(30 * MIN, gap * 0.6);
+      }
+      rec.retrievability = Math.min(1, (rec.retrievability || 0.8) * 0.9);
+    } else {
+      /* 普通 Good */
+      rec.correct = (rec.correct || 0) + 1;
+      rec.consecutiveCorrect = (rec.consecutiveCorrect || 0) + 1;
+      if (!ctx.assisted) rec.independentRecallCount = (rec.independentRecallCount || 0) + 1;
+      const st = rec.state || 'learning';
+      if (st === 'learning') {
+        rec.state = 'review';
+        rec.masteryLevel = Math.max(2, rec.masteryLevel || 1);
+        rec.nextReviewAt = now + DAY;
+      } else if (st === 'relearning') {
+        rec.state = 'review';
+        rec.masteryLevel = Math.max(2, Math.min(3, rec.masteryLevel || 2));
+        rec.nextReviewAt = now + DAY;
+      } else {
+        const gap = Math.max(DAY, (rec.nextReviewAt || now) - now);
+        rec.nextReviewAt = now + Math.min(60 * DAY, gap * 1.8);
+        if (rec.consecutiveCorrect >= 2 && (rec.masteryLevel || 1) < 3) rec.masteryLevel = 3;
+        else if ((rec.masteryLevel || 1) < 2) rec.masteryLevel = 2;
+      }
+      rec.stability = Math.max(rec.stability || 1, Math.round(((rec.nextReviewAt - now) / DAY) * 10) / 10);
+      rec.box = Math.min(7, (rec.box || 0) + 1);
+    }
+    rec.due = rec.nextReviewAt;
+    rec.last = now;
+    pushHistory(rec, before, Object.assign({}, ctx, { rating: rating, fast: fast }));
+    return rec;
+  }
+
+
   /* ================= 统计 ================= */
+  /* 每日复习队列：排除 L4 熟词；优先级 relearning > learning > review，再按到期时间 */
   function dueWords() {
+    const now = Date.now();
+    const rank = (r) => (r.state === 'relearning' ? 0 : r.state === 'learning' ? 1 : 2);
+    return WORDS.filter((w) => {
+      const r = S.words[w.id];
+      return r && (r.seen || 0) > 0 && !r.isFastMastered && (r.nextReviewAt || 0) <= now;
+    }).sort((a, b) => {
+      const ra = S.words[a.id]; const rb = S.words[b.id];
+      const d = rank(ra) - rank(rb);
+      return d !== 0 ? d : (ra.nextReviewAt || 0) - (rb.nextReviewAt || 0);
+    });
+  }
+  /* L4 熟词维护：到抽查日才出现，不进入每日必做 */
+  function maintenanceWords() {
     const now = Date.now();
     return WORDS.filter((w) => {
       const r = S.words[w.id];
-      return r && r.seen > 0 && r.due <= now;
-    }).sort((a, b) => S.words[a.id].due - S.words[b.id].due);
+      return r && r.isFastMastered && (r.nextReviewAt || 0) <= now;
+    }).sort((a, b) => S.words[a.id].nextReviewAt - S.words[b.id].nextReviewAt);
+  }
+  function relearnWords() {
+    const now = Date.now();
+    return WORDS.filter((w) => {
+      const r = S.words[w.id];
+      return r && r.state === 'relearning' && !r.isFastMastered && (r.nextReviewAt || 0) <= now;
+    });
+  }
+  function hardWords() {
+    return WORDS.filter((w) => {
+      const r = S.words[w.id];
+      return r && (r.hardWord || (r.lapses || 0) >= 3);
+    }).sort((a, b) => (S.words[b.id].lapses || 0) - (S.words[a.id].lapses || 0));
+  }
+  function masteryStats() {
+    const out = { 1: 0, 2: 0, 3: 0, 4: 0, learning: 0, review: 0, relearning: 0 };
+    Object.keys(S.words).forEach((id) => {
+      const r = S.words[id];
+      if (!r || !(r.seen || 0)) return;
+      const lv = r.isFastMastered ? 4 : (r.masteryLevel || 1);
+      out[lv] = (out[lv] || 0) + 1;
+      if (r.state) out[r.state] = (out[r.state] || 0) + 1;
+    });
+    return out;
   }
   function masteredCount() {
-    return Object.keys(S.words).filter((id) => S.words[id].box >= 5).length;
+    return Object.keys(S.words).filter((id) => S.words[id].isFastMastered || S.words[id].masteryLevel >= 4 || S.words[id].box >= 5).length;
   }
   function accStats() {
     let c = 0; let t = 0;
@@ -609,6 +838,30 @@
     return startAt ? Math.max(1, Math.round((Date.now() - startAt) / 1000)) : 0;
   }
 
+  /* ================= 回忆计时（3 秒规则用） ================= */
+  /* 只统计「独立回忆」时间：查看释义期间暂停累计，看过释义后本题不再算独立回忆 */
+  function resetRecallClock() {
+    SESS.qStart = Date.now();
+    SESS.pausedMs = 0;
+    SESS.pauseAt = 0;
+    SESS.assisted = false;
+  }
+  function pauseRecall() {
+    if (SESS.pauseAt) return;
+    SESS.pauseAt = Date.now();
+    SESS.assisted = true;
+  }
+  function resumeRecall() {
+    if (!SESS.pauseAt) return;
+    SESS.pausedMs = (SESS.pausedMs || 0) + (Date.now() - SESS.pauseAt);
+    SESS.pauseAt = 0;
+  }
+  function recallMs() {
+    if (!SESS.qStart) return 99999;
+    const end = SESS.pauseAt || Date.now();
+    return Math.max(0, end - SESS.qStart - (SESS.pausedMs || 0));
+  }
+
   /* ================= 真实学习时长 ================= */
   const TRACK = { active: false, last: 0, id: null, act: Date.now() };
   document.addEventListener('pointerdown', function () { TRACK.act = Date.now(); }, true);
@@ -689,7 +942,14 @@
     { id: 'review', tag: 'REVIEW', ch: '复', name: '混合复习', desc: '间隔重复队列，多种题型混合巩固到期单词。', bg: '#e7f5ff', fg: '#1971c2' },
     { id: 'daily', tag: 'DAILY', ch: '日', name: '今日词汇', desc: '课程配套：10 个新词 + 到期复习。', bg: '#eef1ff', fg: '#3b5bdb' }
   ];
-  function modeMeta(id) { return MODES.find((m) => m.id === id) || MODES[0]; }
+  function modeMeta(id) {
+    const m = MODES.find((x) => x.id === id);
+    if (m) return m;
+    /* 复习页里的两个附加训练：不出现在训练中心卡片里 */
+    if (id === 'maintenance') return { id: id, tag: 'MAINTENANCE', name: '熟词抽查', desc: 'L4 精通词低频抽查' };
+    if (id === 'relearn') return { id: id, tag: 'RELEARN', name: '遗忘恢复', desc: '遗忘单词重新学习' };
+    return MODES[0];
+  }
 
   /* ================= 多维能力模型 ================= */
   /* 六项能力各自独立记录分数、等级与知识点，不再只有一个总等级 */
@@ -1866,9 +2126,12 @@
     if (mode === 'cloze') return elig.filter((w) => clozeOf(w)).length;
     elig.forEach((w) => {
       const r = S.words[w.id];
-      if (mode === 'review') { if (r && r.seen > 0 && r.due <= now) n++; }
-      else if (mode === 'flash' || mode === 'quiz') n++;
-      else if (r && r.seen > 0) n++;
+      if (mode === 'review') { if (r && r.seen > 0 && !r.isFastMastered && (r.nextReviewAt || 0) <= now) n++; }
+      else if (mode === 'maintenance') { if (r && r.isFastMastered && (r.nextReviewAt || 0) <= now) n++; }
+      else if (mode === 'relearn') { if (r && r.state === 'relearning' && !r.isFastMastered && (r.nextReviewAt || 0) <= now) n++; }
+      else if (mode === 'quiz') n++;
+      else if (mode === 'flash') { if (!r || (r.state !== 'review' && !r.isFastMastered && (r.nextReviewAt || 0) <= now)) n++; }
+      else if (r && r.seen > 0 && !r.isFastMastered) n++;
     });
     if ((mode === 'spell' || mode === 'listen' || mode === 'cloze') && seenTotal === 0) return elig.length;
     return n;
@@ -2378,9 +2641,14 @@
   /* ================= 复习计划 ================= */
   function renderReview() {
     const due = dueWords();
-    const listHtml = due.slice(0, 12).map((w) =>
-      `<div class="list-row"><div style="display:flex;align-items:center;gap:10px"><span class="lv-pill lv-${w.level}">${w.level}</span><div><b>${esc(w.word)}</b> <span class="muted">${esc(w.cn)}</span></div></div><span class="muted" style="font-size:12px">第 ${S.words[w.id].box} 轮</span></div>`
-    ).join('');
+    const maint = maintenanceWords();
+    const relearn = relearnWords();
+    const hardList = hardWords();
+    const ms = masteryStats();
+    const listHtml = due.slice(0, 12).map((w) => {
+      const r = S.words[w.id];
+      return `<div class="list-row"><div style="display:flex;align-items:center;gap:10px"><span class="lv-pill lv-${w.level}">${w.level}</span><div><b>${esc(w.word)}</b> <span class="muted">${esc(w.cn)}</span><div class="muted" style="font-size:12px">${esc(masteryName(r.masteryLevel))} · ${esc(stateName(r.state))}</div></div></div><span class="muted" style="font-size:12px">${r.state === 'relearning' ? '待重学' : '到期'}</span></div>`;
+    }).join('');
     const lnDue = Object.keys(S.listenNotes || {}).map((k) => S.listenNotes[k])
       .filter((n) => (n.due || 0) <= Date.now()).sort((a, b) => (a.due || 0) - (b.due || 0));
     const lnHtml = lnDue.length ? lnDue.slice(0, 8).map((n) =>
@@ -2405,12 +2673,35 @@
           ${due.length ? listHtml : '<div class="empty"><h4>暂时没有到期单词</h4><p>去训练中心学习新词，之后会在这里按计划出现。</p></div>'}
         </div>
         <div class="card">
-          <div class="card-head"><h3>间隔重复规则</h3></div>
-          <div class="list-row"><div>第 1 轮<div class="muted">初次学习，立即复习</div></div><b>当天</b></div>
-          <div class="list-row"><div>第 2–3 轮<div class="muted">短期巩固</div></div><b>1–2 天</b></div>
-          <div class="list-row"><div>第 4–5 轮<div class="muted">中期记忆</div></div><b>4–7 天</b></div>
-          <div class="list-row"><div>第 6 轮以上<div class="muted">长期记忆</div></div><b>15–60 天</b></div>
-          <p class="muted" style="margin-top:14px;line-height:1.7">答错会立即回到第 1 轮，并在当天重新出现；答对则进入下一轮，间隔翻倍延长。</p>
+          <div class="card-head"><h3>间隔重复与状态规则</h3></div>
+          <div class="list-row"><div>新词学习 Again<div class="muted">完全想不起来</div></div><b>10 分钟后</b></div>
+          <div class="list-row"><div>新词学习 Hard<div class="muted">想得慢 / 不确定</div></div><b>30 分钟后</b></div>
+          <div class="list-row"><div>新词学习 Good<div class="muted">独立回忆成功</div></div><b>次日验证</b></div>
+          <div class="list-row"><div>复习 Again<div class="muted">退出复习，进入遗忘重学</div></div><b>10 分钟后</b></div>
+          <div class="list-row"><div>复习 Hard<div class="muted">缩短原间隔</div></div><b>×0.6</b></div>
+          <div class="list-row"><div>复习 Good<div class="muted">延长原间隔</div></div><b>×1.8，上限 60 天</b></div>
+          <div class="list-row"><div>3 秒内独立答对<div class="muted">直接判定 L4 精通，退出每日队列</div></div><b>60 天后抽查</b></div>
+          <p class="muted" style="margin-top:10px;line-height:1.7">查看释义或使用提示后答对，不算独立回忆，也不会触发 3 秒规则。L4 只做低频抽查：抽查又快又准就继续拉长到 120/240 天，答错则退出 L4 进入遗忘重学。</p>
+        </div>
+      </div>
+      <div class="grid-3" style="margin-top:18px">
+        <div class="card">
+          <div class="card-head"><h3>等级分布</h3><span class="hint">共 ${Object.keys(S.words).length} 条记录</span></div>
+          <div class="list-row"><div>L1 初学</div><b>${ms[1] || 0}</b></div>
+          <div class="list-row"><div>L2 熟悉</div><b>${ms[2] || 0}</b></div>
+          <div class="list-row"><div>L3 熟练</div><b>${ms[3] || 0}</b></div>
+          <div class="list-row"><div>L4 精通</div><b>${ms[4] || 0}</b></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>熟词维护</h3><span class="hint">L4 低频抽查 · 到期 ${maint.length}</span></div>
+          ${maint.length ? maint.slice(0, 6).map((w) => '<div class="list-row"><div><b>' + esc(w.word) + '</b> <span class="muted">' + esc(w.cn) + '</span></div><span class="muted" style="font-size:12px">抽查</span></div>').join('') + '<button class="btn btn-soft btn-block btn-sm" style="margin-top:10px" data-act="start" data-mode="maintenance">开始抽查</button>'
+            : '<div class="empty" style="padding:16px"><p>暂未到抽查日。L4 精通词每 60 天起抽查一次，表现稳定会继续拉长间隔。</p></div>'}
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>遗忘恢复 / 重点难词</h3><span class="hint">重学 ${relearn.length} · 难词 ${hardList.length}</span></div>
+          ${relearn.length ? relearn.slice(0, 4).map((w) => '<div class="list-row"><div><b>' + esc(w.word) + '</b> <span class="muted">' + esc(w.cn) + '</span></div><span class="muted" style="font-size:12px">待重学</span></div>').join('') : '<p class="muted">暂无需要重学的单词。</p>'}
+          ${hardList.length ? '<p class="muted" style="margin-top:10px">重点难词：' + esc(hardList.slice(0, 6).map((w) => w.word).join('、')) + '</p>' : ''}
+          ${relearn.length ? '<button class="btn btn-ghost btn-block btn-sm" style="margin-top:10px" data-act="start" data-mode="relearn">开始遗忘恢复</button>' : ''}
         </div>
       </div>
       <div class="card" style="margin-top:18px">
@@ -2722,6 +3013,19 @@
 
   /* ---------- 语法考点识别与造句检测 ---------- */
   const GRAMMAR_HINTS = [
+    { name: '倒装', re: /\b(never|seldom|hardly|rarely|little|not only|no sooner|neither|nor|here comes|there goes|only (when|after|then|if))\b/i, rule: '否定词或 only 置于句首时助动词提前（Never have I…）；或地点/方向状语前置＋完全倒装（Here comes the bus.)', example: 'Never have I seen such a beautiful city.' },
+    { name: '虚拟语气', re: /\b(if i were|would have|would|could have|had known|were to)\b/i, rule: '与现在事实相反：If + 过去式(were), would/could + 动词原形；与过去相反：If + had done, would have done', example: 'If I were you, I would take that offer.' },
+    { name: '定语从句', re: /\b(who|whom|whose|which|that|where|when)\b[^.]{0,40}\b(is|are|was|were|has|have|can|will)\b/i, rule: '先行词 + 关系词(who/which/that/whose/where/when) + 从句', example: 'The book that you lent me is really useful.' },
+    { name: '宾语从句', re: /\b(asked|know|wonder|believe|think|said|told|whether|if)\b[^.]{0,30}\b(that|if|whether|what|when|where|why|how)\b/i, rule: '主句 + that/if/whether/疑问词 + 陈述语序（从句不倒装）', example: 'She asked me whether I had finished the report.' },
+    { name: '主语从句', re: /\b(what|whether|that)\b[^.]{0,25}\b(is|was|makes|surprised|matters)\b/i, rule: 'What / That / Whether 引导的从句作主语，谓语用单数', example: 'What he said surprised everyone.' },
+    { name: '状语从句', re: /\b(when|while|because|although|though|if|unless|as soon as|so that|even if)\b/i, rule: '从属连词(when/if/because/although/while…) + 从句，注意主将从现', example: 'Although it was raining, we went out for a walk.' },
+    { name: '非谓语动词', re: /\b(having (done|finished|seen)|to (be|do|go|make|learn|improve)|-ing\b)/i, rule: 'to do / doing / done 作主语、宾语、定语或状语（一个句子里不能有两个谓语）', example: 'Having finished the work, she went home.' },
+    { name: '主谓一致', re: /\b(the number of|a number of|either|neither|each of|everyone|nobody)\b/i, rule: '主语与谓语在人称和数上保持一致（The number of… 用单数）', example: 'The number of students has increased this year.' },
+    { name: '强调句', re: /\bit (is|was)\b[^.]{0,40}\bthat\b/i, rule: 'It is/was + 被强调部分 + that/who + 其余部分', example: 'It was in 2019 that we first met.' },
+    { name: 'there be', re: /\bthere (is|are|was|were)\b/i, rule: 'There is/are + 名词 + 地点或时间（就近原则）', example: 'There are two books on the desk.' },
+    { name: '反义疑问句', re: /\b(don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|can't)\s+(you|he|she|it|they|we)\b/i, rule: '陈述句 + 简短问句：前肯后否、前否后肯，助动词与主语一致', example: 'You like coffee, don\'t you?' },
+    { name: '感叹句', re: /^(what|how)\b/i, rule: 'What + (a/an) + 形容词 + 名词 + 主谓！／ How + 形容词/副词 + 主谓！', example: 'What a lovely day it is!' },
+    { name: '祈使句', re: /^(please\b|don't\b|let's\b)/i, rule: '动词原形开头，否定用 Don\'t + 动词原形', example: 'Please close the window before you leave.' },
     { name: '现在完成进行时', re: /\b(have|has)\s+been\s+\w+ing\b/i, rule: 'have/has been + 动词-ing', example: 'She has been reading for two hours.' },
     { name: '现在完成时', re: /\b(have|has)\s+(\w+ed|been|gone|done|seen|made|taken|written|eaten|read|known|spoken|kept)\b/i, rule: 'have/has + 过去分词', example: 'They have finished their homework.' },
     { name: '现在进行时', re: /\b(am|is|are)\s+\w+ing\b/i, rule: 'be（am/is/are）+ 动词-ing', example: 'They are playing football now.' },
@@ -2777,19 +3081,18 @@
         }
       }
       if (m.kind === 'g' && (m.variant || 0) === 2) {
-        /* 造句题必须说清楚考哪个知识点，并带出原题，避免用户只看到“语法基础”无从下手 */
+        /* 造句题：给结构规则 + 通用示例句，要求用规则自己造句，不要求复现原句 */
         const kp = inferGrammarPoint(m);
         const hint = GRAMMAR_HINTS.find((x) => x.name === kp);
-        const opts = m.opts || [];
-        const right = opts.length && m.ans != null ? opts[m.ans] : '';
-        const origin = m.q
-          ? '原题：' + m.q + (right ? '（正确答案：' + right + '）' : '')
-          : '';
+        const sample = (hint && hint.example) || mistakeCorrectSentence(m) || '';
+        const ruleTxt = hint ? hint.rule : '句中必须真正出现该语法结构（换词改写不算）';
         return Object.assign(base, {
           mode: 'self',
-          head: '用「' + kp + '」写一个英文句子',
-          sub: (origin ? origin + '。' : '') + (hint ? '结构：' + hint.rule + '。' : '') + '写完点「AI 批改」，由 AI 判定语法与结构是否通过。',
-          ref: mistakeCorrectSentence(m), isVariant: true
+          head: '用「' + kp + '」自己造一个句子',
+          sub: '必须符合：' + ruleTxt + '。' +
+            (sample ? '示例句只作示范，照抄示例或只替换个别名词不算通过；' : '') +
+            '写完点「AI 批改」，由 AI 按规则判定。',
+          ref: sample, isVariant: true
         });
       }
       const opts = m.opts || [];
@@ -2952,12 +3255,12 @@
       html = '<div class="q-item" id="mebox' + i + '">' + tags +
         '<div class="q-item-title">' + esc(it.head) + '</div>' +
         '<div class="q-sub" style="margin-bottom:8px">' + esc(it.sub) + '</div>' +
-        '<textarea class="write-box" id="meself' + i + '" placeholder="用英文写一句话..."' + (res ? ' disabled' : '') + '>' + (res ? esc(res.chosen) : '') + '</textarea>' +
+        '<textarea class="write-box" id="meself' + i + '" placeholder="按上面的规则自己造一句（不要照抄示例）..."' + (res ? ' disabled' : '') + '>' + (res ? esc(res.chosen) : '') + '</textarea>' +
         (res ? '' : '<div class="self-acts">' +
           (aiConfigured()
             ? '<button class="btn btn-primary btn-sm" data-act="mk-ai-check" data-i="' + i + '">AI 批改</button>'
             : '<span class="hint">未配置 AI，无法判定是否通过；请到设置填写 AI 接口</span>') +
-          '<button class="btn btn-ghost btn-sm" data-act="mk-giveup" data-i="' + i + '">不会写，看参考</button>' +
+          (it.ref ? '<button class="btn btn-ghost btn-sm" data-act="mk-giveup" data-i="' + i + '">不会写，看示例句</button>' : '') +
           '</div><div class="hint" id="meai' + i + '" style="margin-top:6px"></div>') +
         '<div class="' + whyCls + '" id="mewhy' + i + '">' + (res ? mistakeFeedbackText(it, res) : '') + '</div></div>';
     } else {
@@ -3003,7 +3306,7 @@
     if (res && res.ok) return '正确。' + why;
     const dot = /[.!?。？！]$/.test(String(answerText || '')) ? '' : '。';
     if (it.mode === 'self' || it.mode === 'input') {
-      return '参考句子：' + (answerText || '—') + (zh ? '（' + zh + '）' : '') + dot +
+      return '示例句（供参考，不需要照抄）：' + (answerText || '—') + (zh ? '（' + zh + '）' : '') + dot +
         (why ? '解析：' + why : '');
     }
     return '正确答案：' + (answerText || '—') + dot + why;
@@ -3021,15 +3324,29 @@
     const answered = text || ((STUDY.mDone && STUDY.mDone[i] && STUDY.mDone[i].chosen) || '');
     if (!answered) { toast(isSelf ? '先写出你的句子，再让 AI 批改' : '先写出你的翻译，再让 AI 审查'); return; }
     const ref = mistakeCorrectSentence(it.m || {}) || it.ref || '';
+    /* 造句题不允许照抄示例：与示例逐词相同直接拦下，不浪费一次 AI 批改 */
+    if (isSelf && ref) {
+      const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z' ]/g, '').replace(/\s+/g, ' ').trim();
+      if (norm(answered) === norm(ref)) {
+        const box0 = document.getElementById('meai' + i);
+        if (box0) box0.textContent = '这句和示例句完全一样，请自己换一个说法（示例只是示范，不是标准答案）。';
+        return;
+      }
+    }
     const box = document.getElementById('meai' + i);
     if (btn) { btn.disabled = true; btn.textContent = '批改中…'; }
     if (box) box.textContent = 'AI 正在批改…';
     try {
       const sys = isSelf
-        ? '你是严格的英语老师。学生要用指定语法点造一个句子。请只做三件事：1) 判断句子语法是否正确；2) 判断是否用上了指定语法结构；3) 给出中文点评和更好的写法。只指出真实存在的错误，不要臆造错误（例如句子已有主语就不要说缺主语）。总字数不超过 150 字。最后必须另起一行只输出评分结论：RESULT: PASS 或 RESULT: FAIL（语法正确且用上指定结构才 PASS）。'
+        ? '你是严格的英语老师。学生要按给定规则自己造一个句子，这不是翻译，也不要求与原句一致。请只做三件事：1) 判断语法是否正确；2) 判断是否真正满足规则（时态/结构/必须用词）；3) 判断是否照抄示例：与示例逐词相同、或只替换了个别名词/人名，视为不合格。只指出真实存在的错误，不要臆造（例如句子已有主语就不要说缺主语），也不要因为与示例不同就判错。总字数不超过 150 字。最后必须另起一行只输出评分结论：RESULT: PASS 或 RESULT: FAIL（语法正确、满足规则、且不是照抄示例才 PASS）。'
         : '你是严格的英语老师。审查学生的中译英：1) 是否准确表达中文原意；2) 语法、时态、用词是否错误；3) 给出更自然的英文和中文原因。只指出真实存在的错误，不要臆造。总字数不超过 150 字，直接给结论。';
+      const kpName = isSelf ? inferGrammarPoint(it.m || {}) : '';
+      const hint = isSelf ? GRAMMAR_HINTS.find((x) => x.name === kpName) : null;
       const user = isSelf
-        ? '语法点：' + inferGrammarPoint(it.m || {}) + (it.sub ? '；' + it.sub : '') + '；参考句子：' + ref + '；学生句子：' + answered
+        ? '语法规则：' + kpName + (hint ? '（' + hint.rule + '）' : '（按该语法点最常见的标准结构判定）') +
+          (ref ? '；示例句（仅供示范，学生照抄即判不通过）：' + ref : '') +
+          '；学生自己造的句子：' + answered +
+          '；请判断：语法是否正确、是否满足上述规则、是否明显照抄示例。'
         : '中文原句：' + ((it.m && it.m.q) || it.head || '') + '；参考答案：' + ref + '；学生翻译：' + answered;
       const out = await aiChat([
         { role: 'system', content: sys },
@@ -3188,8 +3505,9 @@
   function wordStatus(w) {
     const r = S.words[w.id];
     if (!r || !r.seen) return { cls: 's-new', text: '未学' };
-    if (r.box >= 5) return { cls: 's-done', text: '已掌握' };
-    return { cls: 's-learn', text: '学习中' };
+    if (r.isFastMastered || r.masteryLevel >= 4) return { cls: 's-done', text: 'L4 精通' };
+    if (r.state === 'relearning') return { cls: 's-learn', text: '遗忘重学' };
+    return { cls: 's-learn', text: masteryName(r.masteryLevel || 1) };
   }
 
   function renderWordList() {
@@ -3209,8 +3527,10 @@
     const shown = rows.slice(0, 200);
     box.innerHTML = shown.map((w) => {
       const st = wordStatus(w);
+      const r = S.words[w.id];
+      const meta = r && r.seen ? (stateName(r.state) + ' · 上次 ' + fmtDate(r.lastReviewedAt) + ' · 下次 ' + fmtDate(r.nextReviewAt)) : '';
       return `<button class="word-row" data-act="word" data-id="${w.id}">
-        <span class="word-main">${esc(w.word)} <em>${esc(w.ipa)}</em></span>
+        <span class="word-main">${esc(w.word)} <em>${esc(w.ipa)}</em>${meta ? '<i class="muted" style="font-size:12px;font-style:normal;display:block">' + esc(meta) + '</i>' : ''}</span>
         <span class="word-cn">${esc(w.cn)}</span>
         <span class="lv-pill lv-${w.level}">${w.level}</span>
         <span class="status ${st.cls}">${st.text}</span>
@@ -3306,6 +3626,21 @@
       '</div></div>';
   }
 
+  /* 词汇掌握等级分布（L1–L4 + 三态计数） */
+  function reportLevelHtml() {
+    const m = masteryStats();
+    const total = (m[1] || 0) + (m[2] || 0) + (m[3] || 0) + (m[4] || 0);
+    const pct = (n) => total ? Math.round((n / total) * 100) : 0;
+    return `<div class="card" style="margin-top:18px">
+      <div class="card-head"><h3>词汇掌握等级</h3><span class="hint">共 ${total} 个已学词 · 新词学习 ${m.learning || 0} · 长期复习 ${m.review || 0} · 遗忘重学 ${m.relearning || 0}</span></div>
+      <div class="list-row"><div>L1 初学<div class="muted">刚接触，尚不能稳定回忆</div></div><b>${m[1] || 0} · ${pct(m[1] || 0)}%</b></div>
+      <div class="list-row"><div>L2 熟悉<div class="muted">知道意思，但容易犹豫</div></div><b>${m[2] || 0} · ${pct(m[2] || 0)}%</b></div>
+      <div class="list-row"><div>L3 熟练<div class="muted">多次独立回忆成功</div></div><b>${m[3] || 0} · ${pct(m[3] || 0)}%</b></div>
+      <div class="list-row"><div>L4 精通<div class="muted">3 秒内快速回忆，仅低频抽查</div></div><b>${m[4] || 0} · ${pct(m[4] || 0)}%</b></div>
+      <p class="muted" style="margin-top:10px;line-height:1.7">目标是 L4 占比逐步上升：L4 不进入每日复习，只在 60 天起的抽查里出现；抽查答错会退回遗忘重学。</p>
+    </div>`;
+  }
+
   function renderReport() {
     const acc = accStats();
     const seenCount = Object.keys(S.words).length;
@@ -3344,6 +3679,7 @@
       ${taskVsMasteryHtml()}
       ${skillTrendHtml()}
       ${weekSummaryHtml()}
+      ${reportLevelHtml()}
       <div class="grid-2" style="margin-top:18px">
         <div class="card">
           <div class="card-head"><h3>近 14 天学习量</h3><span class="hint">新学 + 复习</span></div>
@@ -4506,18 +4842,30 @@
   }
 
   /* ================= 训练会话 ================= */
-  const SESS = { active: false, mode: null, q: [], types: [], i: 0, ok: 0, answered: 0, locked: false, cur: null, timer: null, day: null };
+  const SESS = { active: false, mode: null, q: [], types: [], i: 0, ok: 0, answered: 0, locked: false, cur: null, timer: null, day: null, qStart: 0, pausedMs: 0, pauseAt: 0, assisted: false, maintenance: false };
 
   function buildQueue(mode, count) {
     const uli = userLi();
     const now = Date.now();
     const rec = (w) => S.words[w.id];
+    /* L4 精通词不进每日队列，只在「熟词维护」抽查里出现 */
+    const live = (w) => !(rec(w) && rec(w).isFastMastered);
     const elig = WORDS.filter((w) => w.li <= uli);
     if (mode === 'cloze') return shuffle(WORDS.filter((w) => w.li <= uli && clozeOf(w))).slice(0, count);
+    /* 熟词维护：只取到期的 L4 词 */
+    if (mode === 'maintenance') return maintenanceWords().slice(0, count);
+    /* 遗忘恢复：只取到期的 Relearning 词 */
+    if (mode === 'relearn') return relearnWords().slice(0, count);
+
+    const dueLive = () => WORDS.filter((w) => rec(w) && (rec(w).seen || 0) > 0 && !rec(w).isFastMastered && (rec(w).nextReviewAt || 0) <= now)
+      .sort((a, b) => {
+        const rank = (r) => (r.state === 'relearning' ? 0 : r.state === 'learning' ? 1 : 2);
+        const d = rank(rec(a)) - rank(rec(b));
+        return d !== 0 ? d : (rec(a).nextReviewAt || 0) - (rec(b).nextReviewAt || 0);
+      });
 
     if (mode === 'daily') {
-      const dueAll = WORDS.filter((w) => rec(w) && rec(w).seen > 0 && rec(w).due <= now)
-        .sort((a, b) => rec(a).due - rec(b).due);
+      const dueAll = dueLive();
       const freshCourse = WORDS.filter((w) => w.cw && !rec(w));
       const out = [];
       const used = {};
@@ -4525,21 +4873,20 @@
         if (!used[w.id] && out.length < count) { used[w.id] = 1; out.push(w); }
       });
       if (out.length < count) {
-        const rest = shuffle(WORDS.filter((w) => w.li <= uli && !used[w.id]));
+        const rest = shuffle(WORDS.filter((w) => w.li <= uli && !used[w.id] && live(w) && !rec(w)));
         for (let i = 0; i < rest.length && out.length < count; i++) { used[rest[i].id] = 1; out.push(rest[i]); }
       }
       return out;
     }
 
-    const due = elig.filter((w) => rec(w) && rec(w).seen > 0 && rec(w).due <= now)
-      .sort((a, b) => rec(a).due - rec(b).due);
+    const due = dueLive();
     if (mode === 'review' && !due.length) return [];
     const fresh = elig.filter((w) => !rec(w)).sort((a, b) => b.li - a.li);
-    const seen = elig.filter((w) => rec(w) && rec(w).seen > 0).sort(() => Math.random() - 0.5);
+    const seen = elig.filter((w) => rec(w) && (rec(w).seen || 0) > 0 && live(w)).sort(() => Math.random() - 0.5);
 
     let pool;
     if (mode === 'review') pool = due;
-    else if (mode === 'flash') pool = due.concat(fresh);
+    else if (mode === 'flash') pool = due.filter((w) => rec(w).state !== 'review').concat(fresh);
     else pool = due.concat(seen.slice(0, 50), fresh);
 
     const out = [];
@@ -4548,7 +4895,7 @@
       if (!used[w.id] && out.length < count) { used[w.id] = 1; out.push(w); }
     });
     if (out.length < count) {
-      const rest = shuffle(elig.filter((w) => !used[w.id]));
+      const rest = shuffle(elig.filter((w) => !used[w.id] && live(w)));
       for (let i = 0; i < rest.length && out.length < count; i++) {
         used[rest[i].id] = 1;
         out.push(rest[i]);
@@ -4559,7 +4906,7 @@
 
   function typesFor(mode, q) {
     if (mode === 'quiz') return q.map((_, i) => (i % 2 === 0 ? 'w2c' : 'c2w'));
-    if (mode === 'review' || mode === 'daily') {
+    if (mode === 'review' || mode === 'daily' || mode === 'maintenance' || mode === 'relearn') {
       return q.map((w, i) => {
         let t = ['w2c', 'c2w', 'cloze', 'listen'][i % 4];
         /* 没有例句的词不冒充「例句填空」，改用其它题型 */
@@ -4574,10 +4921,16 @@
     SESS.fromPlan = !!fromPlan;
     const meta = modeMeta(mode);
     const dueCount = dueWords().length;
-    const count = mode === 'review' ? Math.min(20, dueCount) : (mode === 'quiz' ? 12 : (mode === 'daily' ? 8 : 10));
+    const count = mode === 'review' ? Math.min(20, dueCount)
+      : mode === 'maintenance' ? Math.min(10, maintenanceWords().length)
+        : mode === 'relearn' ? Math.min(10, relearnWords().length)
+          : (mode === 'quiz' ? 12 : (mode === 'daily' ? 8 : 10));
     const q = buildQueue(mode, count);
     if (!q.length) {
-      toast(mode === 'review' ? '暂无到期单词，先去学新词吧' : '暂无可训练的单词');
+      toast(mode === 'review' ? '暂无到期单词，先去学新词吧'
+        : mode === 'maintenance' ? '暂无到抽查日的熟词'
+          : mode === 'relearn' ? '暂无需要重学的单词'
+            : '暂无可训练的单词');
       return;
     }
     launchSession(mode, q, meta);
@@ -4596,6 +4949,7 @@
     meta = meta || modeMeta(mode);
     SESS.active = true;
     SESS.mode = mode;
+    SESS.maintenance = mode === 'maintenance';
     SESS.q = q;
     SESS.types = typesFor(mode, q);
     SESS.snaps = {};
@@ -4635,6 +4989,8 @@
     let type = SESS.types[SESS.i] || 'w2c';
     if (type === 'cloze' && !clozeOf(w)) type = 'w2c';
     SESS.locked = false;
+    /* 记录本题出现时间：3 秒内独立答对即判定 L4 精通 */
+    resetRecallClock();
 
     const body = document.getElementById('sessionBody');
     const foot = document.getElementById('sessionFoot');
@@ -4711,6 +5067,10 @@
 
   function renderFlash(w, body, foot) {
     SESS.cur = { w, type: 'flash' };
+    const r = S.words[w.id];
+    const badge = (r && r.seen)
+      ? '<div class="hint" style="margin-top:6px">' + esc(masteryName(r.isFastMastered ? 4 : r.masteryLevel)) + ' · ' + esc(stateName(r.state)) + '</div>'
+      : '';
     body.innerHTML = `
       <div class="flash-card">
         <div class="flash-top">
@@ -4720,19 +5080,20 @@
         <div class="flash-word">${esc(w.word)}</div>
         <div class="flash-ipa">${esc(w.ipa)} <span class="pos">${esc(w.pos)}</span></div>
         <div style="margin-top:16px"><button class="btn btn-ghost btn-sm" data-act="say">发音</button></div>
+        ${badge}
         <div class="flash-reveal" id="reveal" hidden>
           <div class="flash-cn">${esc(w.cn)}</div>
           <div class="flash-ex">${esc(w.ex)}</div>
           <a class="flash-link" href="${cam(w.word)}" target="_blank" rel="noopener">在剑桥词典中查看完整释义 →</a>
         </div>
       </div>
-      <div class="rate-row" id="rateRow" hidden>
-        <button class="rate-btn r-again" data-act="rate" data-r="again">忘记<small>重新学习</small></button>
-        <button class="rate-btn r-hard" data-act="rate" data-r="hard">模糊<small>1 天后复习</small></button>
-        <button class="rate-btn r-good" data-act="rate" data-r="good">记住<small>延长间隔</small></button>
+      <div class="rate-row" id="rateRow">
+        <button class="rate-btn r-again" data-act="rate" data-r="again">忘记<small>10 分钟后</small></button>
+        <button class="rate-btn r-hard" data-act="rate" data-r="hard">模糊<small>30 分钟后</small></button>
+        <button class="rate-btn r-good" data-act="rate" data-r="good">记住<small>3 秒内＝精通</small></button>
       </div>
       <div class="fb" id="fb"></div>`;
-    foot.innerHTML = '<button class="btn btn-primary btn-block btn-lg" data-act="reveal">显示释义</button>';
+    foot.innerHTML = '<button class="btn btn-ghost btn-block" data-act="reveal">显示释义</button>';
   }
 
   function renderSpell(w, body, foot) {
@@ -4758,35 +5119,30 @@
     const row = document.getElementById('rateRow');
     if (reveal) reveal.hidden = false;
     if (row) row.hidden = false;
+    /* 看释义属于辅助回忆：暂停回忆计时，并取消本题的 3 秒资格 */
+    pauseRecall();
+    clockStop();
     document.getElementById('sessionFoot').innerHTML = '';
     if (SESS.cur && SESS.cur.w) speak(SESS.cur.w.word);
   }
 
-  function applyResult(w, result) {
+  function applyResult(w, result, fast) {
     const rec = ensureRec(w);
     const wasNew = rec.seen === 0;
     rec.seen++;
-    rec.last = Date.now();
-    if (result === 'good') {
-      rec.correct++;
-      rec.box = Math.min(7, rec.box + 1);
-      rec.due = Date.now() + INTERVALS[rec.box] * DAY;
-    } else if (result === 'hard') {
-      rec.box = Math.max(1, rec.box);
-      rec.due = Date.now() + DAY;
-    } else {
-      rec.wrong++;
-      rec.box = 0;
-      rec.due = Date.now();
-    }
+    /* 全部排期交给调度器：三态 + L1–L4 + 3 秒规则
+       第三个参数既支持旧的布尔 fast，也支持新的上下文对象 */
+    const ctx = (fast && typeof fast === 'object') ? fast : { rating: result, fast: fast === true };
+    if (!ctx.rating) ctx.rating = result;
+    scheduleWord(rec, ctx.rating, ctx);
 
     const d = dayRec();
     if (wasNew) d.nw++; else d.rv++;
-    if (result === 'again') d.w++; else d.c++;
-    d.xp += result === 'good' ? 10 : result === 'hard' ? 6 : 3;
+    if (ctx.rating === 'again') d.w++; else d.c++;
+    d.xp += ctx.rating === 'good' ? 10 : ctx.rating === 'hard' ? 6 : 3;
 
     SESS.answered++;
-    if (result !== 'again') SESS.ok++;
+    if (ctx.rating !== 'again') SESS.ok++;
     touchStreak();
     save();
   }
@@ -4796,21 +5152,46 @@
     SESS.locked = true;
     clockStop();
     const w = SESS.cur.w;
-    applyResult(w, r);
+    /* 三个评分按钮与单词同时出现：3 秒内独立点「记住」即判定 L4 精通 */
+    const ms = recallMs();
+    const fast = r === 'good' && !SESS.assisted && ms <= RETIRE_MS;
+    /* 首次作答即视为熟悉度自评：3 秒内记住＝非常熟悉（直接 L4） */
+    const rec0 = ensureRec(w);
+    if (!rec0.familiarity) rec0.familiarity = r === 'good' ? 'auto' : r === 'hard' ? 'vague' : 'new';
+    applyResult(w, r, { fast: fast, assisted: !!SESS.assisted, recallMs: ms, maintenance: !!SESS.maintenance });
     recordPractice('vocab', w.topic, r !== 'again');
     const fb = document.getElementById('fb');
     if (fb) {
       fb.className = 'fb show ok';
-      fb.innerHTML = r === 'good'
-        ? `已记录：<b>${esc(w.word)}</b> 将在更长间隔后再次出现`
-        : r === 'hard'
-          ? `已记录：<b>${esc(w.word)}</b> 明天再复习一次`
-          : `已记录：<b>${esc(w.word)}</b> 稍后会重新出现`;
+      const rec = S.words[w.id] || {};
+      const nextTxt = rec.nextReviewAt ? '下次：' + fmtDate(rec.nextReviewAt) : '';
+      if (fast) {
+        fb.innerHTML = SESS.maintenance
+          ? `抽查通过：<b>${esc(w.word)}</b> 3 秒内快速回忆成功，保持 L4 精通，${nextTxt} 再抽查`
+          : `3 秒内快速回忆成功，<b>${esc(w.word)}</b> 已判定为精通（L4），已退出每日复习队列。${nextTxt} 做一次低频抽查 <button class="btn btn-ghost btn-sm" data-act="unretire" data-id="${esc(w.id)}">撤销</button>`;
+      } else {
+        fb.innerHTML = r === 'good'
+          ? `已记录：<b>${esc(w.word)}</b> 独立回忆成功，${nextTxt} 复习`
+          : r === 'hard'
+            ? `已记录：<b>${esc(w.word)}</b> 模糊，约 30 分钟后再练一次`
+            : `已记录：<b>${esc(w.word)}</b> 忘记，已进入遗忘重学，约 10 分钟后再出现`;
+      }
     }
     const row = document.getElementById('rateRow');
     if (row) row.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     SESS.snaps[SESS.i] = { type: 'flash', ok: r !== 'again', answer: w.word };
     SESS.timer = setTimeout(nextQ, 700);
+  }
+
+  /* 3 秒规则命中后的统一提示（普通队列 / 熟词抽查两种情况） */
+  function fastNote(w) {
+    const rec = S.words[w.id] || {};
+    const next = rec.nextReviewAt ? '下次 ' + fmtDate(rec.nextReviewAt) + ' 抽查' : '';
+    if (SESS.maintenance) {
+      return '<div class="hint retire-note">抽查通过：3 秒内快速回忆成功，保持 L4 精通，' + next + '</div>';
+    }
+    return '<div class="hint retire-note">3 秒内快速回忆成功，已判定为精通（L4），已退出每日复习队列，' + next +
+      ' <button class="btn btn-ghost btn-sm" data-act="unretire" data-id="' + esc(w.id) + '">撤销</button></div>';
   }
 
   function answerChoice(idx) {
@@ -4819,20 +5200,23 @@
     clockStop();
     const q = SESS.cur;
     const ok = q.options[idx] === q.answer;
+    const ms = recallMs();
+    const fast = ok && !SESS.assisted && ms <= RETIRE_MS;
     document.querySelectorAll('#sessionBody .opt').forEach((b, i) => {
       b.disabled = true;
       if (q.options[i] === q.answer) b.classList.add('correct');
       else if (i === idx) b.classList.add('wrong');
     });
-    applyResult(q.w, ok ? 'good' : 'again');
+    applyResult(q.w, ok ? 'good' : 'again', { fast: fast, assisted: !!SESS.assisted, recallMs: ms, maintenance: !!SESS.maintenance });
     recordPractice('vocab', q.w.topic, ok);
     if (!ok && q.type !== 'flash') recordWordMistake(q.w, q.type);
     const fb = document.getElementById('fb');
     if (fb) {
       fb.className = 'fb show ' + (ok ? 'ok' : 'no');
-      fb.innerHTML = ok
+      fb.innerHTML = (ok
         ? `正确！<b>${esc(q.w.word)}</b> ${esc(q.w.ipa)} — ${esc(q.w.cn)}<br>${esc(q.w.ex)}`
-        : `正确答案：<b>${esc(q.w.word)}</b> — ${esc(q.w.cn)}<br>${esc(q.w.ex)}`;
+        : `正确答案：<b>${esc(q.w.word)}</b> — ${esc(q.w.cn)}<br>${esc(q.w.ex)}`) +
+        (fast ? fastNote(q.w) : '');
     }
     SESS.snaps[SESS.i] = { type: q.type, ok: ok, chosen: idx, options: q.options, answer: q.answer, head: q.head };
     document.getElementById('sessionFoot').innerHTML = navFoot();
@@ -4847,17 +5231,20 @@
     clockStop();
     const w = SESS.cur.w;
     const ok = val === w.word.toLowerCase();
+    const ms = recallMs();
+    const fast = ok && !SESS.assisted && ms <= RETIRE_MS;
     input.disabled = true;
     input.classList.add(ok ? 'good' : 'bad');
-    applyResult(w, ok ? 'good' : 'again');
+    applyResult(w, ok ? 'good' : 'again', { fast: fast, assisted: !!SESS.assisted, recallMs: ms, maintenance: !!SESS.maintenance });
     recordPractice('vocab', w.topic, ok);
     if (!ok) recordWordMistake(w, 'spell');
     const fb = document.getElementById('fb');
     if (fb) {
       fb.className = 'fb show ' + (ok ? 'ok' : 'no');
-      fb.innerHTML = ok
+      fb.innerHTML = (ok
         ? `拼写正确！<b>${esc(w.word)}</b> ${esc(w.ipa)} — ${esc(w.cn)}`
-        : `正确拼写是 <b>${esc(w.word)}</b> — ${esc(w.cn)}`;
+        : `正确拼写是 <b>${esc(w.word)}</b> — ${esc(w.cn)}`) +
+        (fast ? fastNote(w) : '');
     }
     SESS.snaps[SESS.i] = { type: 'spell', ok: ok, answer: w.word };
     document.getElementById('sessionFoot').innerHTML = navFoot();
@@ -4967,7 +5354,7 @@
     const w = BY_ID[id];
     if (!w) return;
     const r = S.words[id];
-    const statusText = !r || !r.seen ? '未学习' : r.box >= 5 ? '已掌握' : '学习中';
+    const statusText = !r || !r.seen ? '未学习' : (r.isFastMastered || r.masteryLevel >= 4) ? 'L4 精通' : (r.state === 'relearning' ? '遗忘重学' : masteryName(r.masteryLevel || 1));
     document.getElementById('wordModalBody').innerHTML = `
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <span class="lv-pill lv-${w.level}">${w.level}</span>
@@ -4979,10 +5366,16 @@
       <div class="wm-cn">${esc(w.cn)}</div>
       ${w.ex ? '<div class="wm-ex">' + esc(w.ex) + '</div>' : ''}
       <div class="wm-stat">
-        <div><b>${statusText}</b>状态</div>
-        <div><b>${r ? r.correct : 0}</b>答对</div>
-        <div><b>${r ? r.wrong : 0}</b>答错</div>
-        <div><b>${r ? '第 ' + r.box + ' 轮' : '—'}</b>复习轮次</div>
+        <div><b>${statusText}</b>掌握</div>
+        <div><b>${r ? r.correct || 0 : 0}</b>答对</div>
+        <div><b>${r ? r.wrong || 0 : 0}</b>答错</div>
+        <div><b>${r && r.seen ? esc(stateName(r.state)) : '—'}</b>状态</div>
+      </div>
+      <div class="wm-stat">
+        <div><b>${r ? fmtDate(r.lastReviewedAt) : '—'}</b>上次复习</div>
+        <div><b>${r ? fmtDate(r.nextReviewAt) : '—'}</b>下次复习</div>
+        <div><b>${r ? (r.fastRecallCount || 0) : 0}</b>快速回忆</div>
+        <div><b>${r ? (r.lapses || 0) : 0}</b>遗忘次数</div>
       </div>
       <div class="wm-foot">
         <button class="btn btn-soft" data-act="say-word" data-id="${w.id}">播放发音</button>
@@ -7696,6 +8089,24 @@
       case 'sess-to-mistakes': closeSession(); switchView('mistakes'); break;
       case 'reveal': revealFlash(); break;
       case 'rate': rateFlash(t.dataset.r); break;
+      case 'unretire': {
+        /* 撤销 3 秒判定：退回 L3 并放回复习队列 */
+        const r = S.words[t.dataset.id];
+        if (r) {
+          r.isFastMastered = false;
+          r.retired = 0;
+          r.masteredAt = 0;
+          r.l4Step = 0;
+          r.masteryLevel = 3;
+          r.state = 'review';
+          r.nextReviewAt = Date.now() + DAY;
+          r.due = r.nextReviewAt;
+          save();
+          toast('已撤销，放回复习队列');
+          if (t.parentNode) t.parentNode.style.display = 'none';
+        }
+        break;
+      }
       case 'say': if (SESS.cur && SESS.cur.w) speak(SESS.cur.w.word); break;
       case 'opt': answerChoice(Number(t.dataset.idx)); break;
       case 'spell-submit': submitSpell(); break;
